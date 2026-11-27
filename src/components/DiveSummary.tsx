@@ -8,7 +8,13 @@ import {
   Infinity as InfinityIcon,
   RotateCcw,
 } from 'lucide-react';
-import { OCEAN_AREAS, TIERS, getOceanZone } from '../data/ocean';
+import {
+  CLASSIC_MAX_SCORE,
+  MAX_POINTS_PER_PROMPT,
+  OCEAN_AREAS,
+  TIERS,
+  getOceanZone,
+} from '../data/ocean';
 import type { GameMode, OceanAreaId, RarityTierId, RoundOutcome } from '../types/game';
 import { TierCreatureSprite } from './PixelSprites';
 
@@ -119,8 +125,8 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
   // Bell curve scale: 0..700 for 7-prompt dives, or dynamically extended for Unlimited
   const maxCurveScore =
     mode === 'endless'
-      ? Math.max(700, Math.ceil((totalPoints + 150) / 100) * 100)
-      : 700;
+      ? Math.max(CLASSIC_MAX_SCORE, Math.ceil((totalPoints + 150) / 100) * 100)
+      : CLASSIC_MAX_SCORE;
   const curveMean = mode === 'endless' ? maxCurveScore * 0.42 : 285;
   const curveStd = mode === 'endless' ? maxCurveScore * 0.16 : 92;
 
@@ -320,8 +326,8 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
               }}
             >
               {/* Horizontal depth grid lines: 0m, -25, -50, -75, -100 */}
-              {[0, 25, 50, 75, 100].map((val) => {
-                const topPct = 6 + (val / 100) * 78;
+              {[0, 25, 50, 75, MAX_POINTS_PER_PROMPT].map((val) => {
+                const topPct = 6 + (val / MAX_POINTS_PER_PROMPT) * 78;
                 return (
                   <div
                     key={val}
@@ -340,7 +346,7 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
               <div className="absolute bottom-6 left-9 right-2 top-[6%] flex items-stretch justify-around">
                 {outcomes.map((o, idx) => {
                   const t = TIERS[o.tier];
-                  const depthPct = (o.points / 100) * 100;
+                  const depthPct = Math.min(100, (o.points / MAX_POINTS_PER_PROMPT) * 100);
                   const isSelected = selectedIdx === idx;
                   return (
                     <button

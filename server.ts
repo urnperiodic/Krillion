@@ -11,17 +11,42 @@ import type { JudgeResult, RarityTierId } from './src/types/game.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+function getApiKey(): string | undefined {
+  const key =
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.API_KEY;
+  return key?.trim() || undefined;
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
-  },
-});
+  });
+}
 
 // Consistent judge cache so repeat obscure answers return identical scores
+const MAX_CACHE_ENTRIES = 1000;
 const judgeCache = new Map<string, JudgeResult>();
+
+function setCacheBounded(key: string, value: JudgeResult): void {
+  if (judgeCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = judgeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      judgeCache.delete(oldestKey);
+    }
+  }
+  judgeCache.set(key, value);
+}
 
 function normalizeAnswer(raw: string): string {
   return raw
@@ -98,13 +123,15 @@ function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult |
   const singular = singularizeSimple(noArticle);
 
   const candidates = Array.from(new Set([norm, noArticle, singular].filter(Boolean)));
+  // Check obvious plankton first, then reward the RAREST matching tier so overlapping
+  // bank entries never downgrade a Rare / Deep Cut / One in a Krillion pull to Schooler.
   const tierOrder: Exclude<RarityTierId, 'missed'>[] = [
     'plankton',
-    'too_clever',
-    'schooler',
-    'rare',
-    'deep_cut',
     'one_in_a_krillion',
+    'deep_cut',
+    'rare',
+    'schooler',
+    'too_clever',
   ];
 
   // Pass 1: exact normalized match
@@ -219,6 +246,7 @@ function isAuthFatalError(err: unknown): boolean {
 }
 
 async function callModelForJson(
+  ai: GoogleGenAI,
   model: string,
   prompt: string,
   timeoutMs: number,
@@ -245,10 +273,11 @@ async function callModelForJson(
 }
 
 async function generateTextWithRetry(prompt: string): Promise<string> {
+  const ai = getAiClient();
   // Stage 1: Race Gemma 4 26B and Gemma 4 31B concurrently — fastest valid JSON wins!
   try {
     const winner = await Promise.any(
-      PRIMARY_RACE_MODELS.map((model) => callModelForJson(model, prompt, 4500, false))
+      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 5000, false))
     );
     console.log(`[Krillion Judge] Race winner: ${winner.model} (${winner.ms}ms)`);
     return winner.text;
@@ -270,7 +299,7 @@ async function generateTextWithRetry(prompt: string): Promise<string> {
   let lastErr: unknown;
   for (const model of BACKUP_MODELS) {
     try {
-      const result = await callModelForJson(model, prompt, 4500, true);
+      const result = await callModelForJson(ai, model, prompt, 4500, true);
       console.log(`[Krillion Judge] Backup winner: ${result.model} (${result.ms}ms)`);
       return result.text;
     } catch (err) {
@@ -290,7 +319,7 @@ async function judgeWithGemini(
   promptHint: string | undefined,
   rawAnswer: string
 ): Promise<JudgeResult> {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!getApiKey()) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
@@ -299,15 +328,16 @@ Players try to give the RAREST factually valid answer to an open-ended prompt.
 
 Rules:
 1. VALIDITY: Be fair and accurate. Forgive minor spelling typos, missing accents, or singular/plural differences if the intended real-world answer is unambiguous. Reject nonsense, made-up words, overly generic answers that dodge the prompt (e.g., "thing", "stuff"), or factually wrong items.
-2. RARITY TIERS (estimate how often everyday English-speaking trivia players would type this answer under a 25-second timer):
-   - "plankton" (10 pts): Top 10 most obvious everyday answers (>15% of players).
-   - "too_clever" (15 pts): Trap answers that feel clever yet many trivia fans immediately reach for (e.g. "platypus" for venomous animal, "Brave" for browser, "eyeball" for object with a lens).
-   - "schooler" (30 pts): Solid real knowledge below the mainstream pack (2%–8% of players).
-   - "rare" (60 pts): Genuinely uncommon, impressive answer (0.4%–2% of players).
-   - "deep_cut" (85 pts): Highly obscure, specialist or niche valid answer (0.05%–0.4% of players).
-   - "one_in_a_krillion" (100 pts): Ultra-obscure real-world gem almost nobody would recall in 25 seconds (<0.05% of players).
-3. Keep "reason" crisp, witty, and under 16 words.
-4. Provide "estimatedPercent" as a concise string like "0.03%", "0.8%", "12%", or "0%" if invalid.
+2. RARITY TIERS (calibrated to REAL krillion.io player frequency under a frantic 25-second timer, where ~70% of players type the top ~8 obvious answers):
+   - "plankton" (10 pts): ONLY the ~6–8 most obvious default answers everyone blurts out first (e.g., "Camera", "Glasses", "Chrome", "Safari", "Spoon", "Karate", "Chicken noodle soup").
+   - "too_clever" (15 pts): ONLY the ~2–4 infamous cliché trivia traps everyone tries when trying to be clever (e.g., "platypus" for venomous animal, "Brave"/"Tor" for browser, "eyeball" for object with a lens). Do NOT overuse this tier.
+   - "schooler" (30 pts): Well-known everyday answers outside the top 8, roughly ranks #9–#18 (e.g., "Periscope", "Opera GX", "Argon", "Borscht", "Mandoline").
+   - "rare" (60 pts): Award GENEROUSLY! Any genuinely creative, lateral, specific, or unexpected valid answer outside the top ~18 everyday guesses (e.g., "Water jetpack", "Sextant", "Otoscope", "Melissophobia", "Lynx", "Osmium", "Furlong").
+   - "deep_cut" (85 pts): Award READILY for legitimately niche, specialist, regional, technical, or historical valid answers that almost no casual player would pull in 25 seconds (e.g., "Phoropter", "BepiColombo", "Qutebrowser", "Smoot", "Avgolemono", "Kinkajou").
+   - "one_in_a_krillion" (100 pts): Award whenever the player pulls a genuinely obscure, hyper-specific, archaic, scholarly, or delightfully unexpected real gem almost nobody would recall in 25 seconds (e.g., "Retinoscope", "Chinois", "Cullen skink", "Silambam", "Praseodymium", "Malbolge", "Namaka").
+3. GENEROSITY & TIE-BREAKER RULE: Do NOT be stingy. Real Krillion rewards creative and uncommon answers with "rare", "deep_cut", and "one_in_a_krillion" frequently—do not default good niche pulls down to "schooler" or "too_clever". Whenever an answer is borderline between two tiers, ALWAYS pick the rarer (higher-scoring) tier.
+4. Keep "reason" crisp, witty, and under 16 words.
+5. Provide "estimatedPercent" as a concise string like "0.03%", "0.8%", "12%", or "0%" if invalid.
 
 Prompt: "${promptText}"${promptHint ? ` (Clarification: ${promptHint})` : ''}
 Player's answer: "${rawAnswer.trim()}"
@@ -363,19 +393,29 @@ async function startServer() {
 
   app.post('/api/judge', async (req, res) => {
     try {
-      const { promptId, promptText, promptHint, answer } = req.body as {
-        promptId?: string;
-        promptText?: string;
-        promptHint?: string;
-        answer?: string;
+      const { promptId, promptText, promptHint, answer } = (req.body ?? {}) as {
+        promptId?: unknown;
+        promptText?: unknown;
+        promptHint?: unknown;
+        answer?: unknown;
       };
 
-      if (!promptText || typeof answer !== 'string') {
+      if (typeof promptText !== 'string' || typeof answer !== 'string') {
         res.status(400).json({ error: 'Missing prompt or answer.' });
         return;
       }
 
+      const cleanPromptText = promptText.trim();
+      const cleanPromptHint =
+        typeof promptHint === 'string' ? promptHint.trim().slice(0, 240) : undefined;
+      const cleanPromptId =
+        typeof promptId === 'string' ? promptId.trim().slice(0, 80) : undefined;
       const trimmed = answer.trim();
+
+      if (cleanPromptText.length === 0 || cleanPromptText.length > 240) {
+        res.status(400).json({ error: 'Invalid prompt text.' });
+        return;
+      }
       if (trimmed.length === 0) {
         res.status(400).json({ error: 'Type an answer before diving.' });
         return;
@@ -386,8 +426,8 @@ async function startServer() {
       }
 
       // 1. Check curated bank first for instant 0ms validation
-      if (promptId) {
-        const bankHit = lookupInCuratedBank(promptId, trimmed);
+      if (cleanPromptId) {
+        const bankHit = lookupInCuratedBank(cleanPromptId, trimmed);
         if (bankHit) {
           res.json(bankHit);
           return;
@@ -395,7 +435,7 @@ async function startServer() {
       }
 
       // 2. Check server cache so repeated edge-case answers get identical scores
-      const cacheKey = `${promptId ?? promptText}::${stripLeadingArticle(normalizeAnswer(trimmed))}`;
+      const cacheKey = `${cleanPromptId ?? cleanPromptText}::${stripLeadingArticle(normalizeAnswer(trimmed))}`;
       const cached = judgeCache.get(cacheKey);
       if (cached) {
         res.json({ ...cached, source: 'cache' });
@@ -403,8 +443,8 @@ async function startServer() {
       }
 
       // 3. Evaluate via Gemini AI Judge
-      const aiResult = await judgeWithGemini(promptText, promptHint, trimmed);
-      judgeCache.set(cacheKey, aiResult);
+      const aiResult = await judgeWithGemini(cleanPromptText, cleanPromptHint, trimmed);
+      setCacheBounded(cacheKey, aiResult);
       res.json(aiResult);
     } catch (err) {
       console.error('[Krillion Judge Error]', err);
@@ -413,12 +453,13 @@ async function startServer() {
         err instanceof Error ? err.message : 'Unable to evaluate your answer right now.';
       let userError = 'Judge connection hiccup — try submitting again!';
       if (
+        status === 401 ||
         status === 403 ||
         message.includes('API_KEY') ||
         message.includes('GEMINI_API_KEY') ||
         message.includes('PERMISSION_DENIED')
       ) {
-        userError = 'AI Judge unavailable: check your Gemini API key in Settings > Secrets.';
+        userError = 'AI Judge unavailable: check GEMINI_API_KEY in your server environment variables.';
       } else if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
         userError = 'AI Judge rate limit reached — wait a moment and try again.';
       } else if (status === 503 || message.includes('UNAVAILABLE')) {
@@ -434,15 +475,22 @@ async function startServer() {
 
   app.post('/api/endless-prompt', async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
+      if (!getApiKey()) {
         res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
         return;
       }
       const { excludeTexts = [], recentPrompts = [] } = (req.body ?? {}) as {
-        excludeTexts?: string[];
-        recentPrompts?: string[];
+        excludeTexts?: unknown;
+        recentPrompts?: unknown;
       };
-      const excluded = [...excludeTexts, ...recentPrompts];
+      const sanitizeList = (arr: unknown): string[] =>
+        Array.isArray(arr)
+          ? arr
+              .filter((item): item is string => typeof item === 'string')
+              .map((s) => s.trim().slice(0, 120))
+              .filter(Boolean)
+          : [];
+      const excluded = [...sanitizeList(excludeTexts), ...sanitizeList(recentPrompts)];
       const rawText = await generateTextWithRetry(
         `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt (like "Name a spice", "Name a bridge", "Name a constellation", "Name a mammal that glides").
 Avoid these already-used prompts: ${excluded.slice(-20).join('; ')}.

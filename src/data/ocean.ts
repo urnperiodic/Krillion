@@ -13,7 +13,9 @@ import type {
 export const PROMPT_TIMER_SECONDS = 25;
 export const CLASSIC_PROMPT_COUNT = 7;
 export const METERS_PER_POINT = 10;
-export const CLASSIC_MAX_DEPTH = 7000;
+export const MAX_POINTS_PER_PROMPT = 100;
+export const CLASSIC_MAX_SCORE = CLASSIC_PROMPT_COUNT * MAX_POINTS_PER_PROMPT;
+export const CLASSIC_MAX_DEPTH = CLASSIC_MAX_SCORE * METERS_PER_POINT;
 
 export const TIER_ORDER: RarityTierId[] = [
   'one_in_a_krillion',
