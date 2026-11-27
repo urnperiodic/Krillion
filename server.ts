@@ -165,10 +165,13 @@ const VALID_AI_TIERS = new Set<Exclude<RarityTierId, 'missed'>>([
   'one_in_a_krillion',
 ]);
 
-const JUDGE_MODEL = 'gemma-4-26b-a4b-it';
-const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-const SECONDARY_FALLBACK_MODEL = 'gemini-3-flash-preview';
-const FINAL_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
+const BACKUP_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+] as const;
+const JUDGE_MODEL = PRIMARY_RACE_MODELS.join(' + ');
 
 function extractJsonObject(raw: string): string {
   const trimmed = raw.trim();
@@ -204,50 +207,79 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-async function generateTextWithRetry(prompt: string): Promise<string> {
-  const attempts: { model: string; timeoutMs: number; useMinimalThinking: boolean }[] = [
-    { model: JUDGE_MODEL, timeoutMs: 4500, useMinimalThinking: false },
-    { model: FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
-    { model: SECONDARY_FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
-    { model: FINAL_FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
-  ];
+function isAuthFatalError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : '';
+  return (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('API_KEY') ||
+    msg.includes('PERMISSION_DENIED')
+  );
+}
 
+async function callModelForJson(
+  model: string,
+  prompt: string,
+  timeoutMs: number,
+  useMinimalThinking: boolean
+): Promise<{ model: string; text: string; ms: number }> {
+  const started = Date.now();
+  const request = ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: {
+      temperature: 0.2,
+      maxOutputTokens: 240,
+      ...(useMinimalThinking
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+        : {}),
+    },
+  });
+  const response = await withTimeout(request, timeoutMs, model);
+  const raw = response.text ?? '';
+  const extracted = extractJsonObject(raw);
+  // Ensure the winning response is actually valid JSON before letting it win the race
+  JSON.parse(extracted);
+  return { model, text: extracted, ms: Date.now() - started };
+}
+
+async function generateTextWithRetry(prompt: string): Promise<string> {
+  // Stage 1: Race Gemma 4 26B and Gemma 4 31B concurrently — fastest valid JSON wins!
+  try {
+    const winner = await Promise.any(
+      PRIMARY_RACE_MODELS.map((model) => callModelForJson(model, prompt, 4500, false))
+    );
+    console.log(`[Krillion Judge] Race winner: ${winner.model} (${winner.ms}ms)`);
+    return winner.text;
+  } catch (aggErr) {
+    const errors =
+      aggErr instanceof AggregateError ? aggErr.errors : [aggErr];
+    const fatalAuth = errors.find((e) => isAuthFatalError(e));
+    if (fatalAuth) {
+      throw fatalAuth;
+    }
+    console.warn(
+      `[Krillion Judge] Primary Gemma race failed (${errors
+        .map((e) => (e instanceof Error ? e.message : String(e)))
+        .join(' | ')}). Failing over to backup models...`
+    );
+  }
+
+  // Stage 2: Fast sequential fallback through Gemini 3.5 Flash-Lite -> Gemini 3 Flash -> Gemini 3.1 Flash-Lite
   let lastErr: unknown;
-  for (const step of attempts) {
+  for (const model of BACKUP_MODELS) {
     try {
-      const request = ai.models.generateContent({
-        model: step.model,
-        contents: prompt,
-        config: {
-          temperature: 0.2,
-          maxOutputTokens: 240,
-          ...(step.useMinimalThinking
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-            : {}),
-        },
-      });
-      const response = await withTimeout(request, step.timeoutMs, step.model);
-      const text = response.text ?? '';
-      if (text.trim().length > 0) {
-        return text;
-      }
-      throw new Error(`Empty response from ${step.model}`);
+      const result = await callModelForJson(model, prompt, 4500, true);
+      console.log(`[Krillion Judge] Backup winner: ${result.model} (${result.ms}ms)`);
+      return result.text;
     } catch (err) {
       lastErr = err;
-      const status = (err as { status?: number })?.status;
-      const code = (err as { code?: string })?.code;
-      const msg = err instanceof Error ? err.message : '';
-      const isAuthFatal =
-        status === 401 ||
-        status === 403 ||
-        msg.includes('API_KEY') ||
-        msg.includes('PERMISSION_DENIED');
-      if (isAuthFatal) {
+      if (isAuthFatalError(err)) {
         throw err;
       }
-      console.warn(
-        `[Krillion Judge] ${step.model} failed (${code ?? status ?? 'error'}): ${msg}. Failing over...`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Krillion Judge] Backup ${model} failed: ${msg}`);
     }
   }
   throw lastErr;

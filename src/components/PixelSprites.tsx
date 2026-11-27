@@ -1,5 +1,5 @@
 import React from 'react';
-import type { DiveBuddyId } from '../types/game';
+import type { DiveBuddyId, RarityTierId } from '../types/game';
 
 interface PixelSpriteProps {
   id: DiveBuddyId;
@@ -253,3 +253,184 @@ export const PixelBuddySprite: React.FC<PixelSpriteProps> = ({
       );
   }
 };
+
+interface TierCreatureSpriteProps {
+  tier: RarityTierId;
+  size?: number;
+  className?: string;
+}
+
+export const TierCreatureSprite: React.FC<TierCreatureSpriteProps> = ({
+  tier,
+  size = 48,
+  className = '',
+}) => {
+  switch (tier) {
+    case 'plankton':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Floating bioluminescent plankton / copepod */}
+          <rect x="4" y="3" width="2" height="1" fill="#cbd5e1" />
+          <rect x="10" y="3" width="2" height="1" fill="#cbd5e1" />
+          <rect x="6" y="4" width="4" height="2" fill="#94b8cc" />
+          <rect x="5" y="6" width="6" height="4" fill="#cbd5e1" />
+          <rect x="6" y="7" width="4" height="2" fill="#f1f5f9" />
+          <rect x="7" y="7" width="1" height="1" fill="#082032" />
+          <rect x="6" y="10" width="4" height="2" fill="#94b8cc" />
+          <rect x="5" y="12" width="1" height="2" fill="#64748b" />
+          <rect x="10" y="12" width="1" height="2" fill="#64748b" />
+          <rect x="7" y="12" width="2" height="2" fill="#94b8cc" />
+        </svg>
+      );
+
+    case 'too_clever':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Golden spotted puffer */}
+          <rect x="7" y="2" width="2" height="1" fill="#fde047" />
+          <rect x="4" y="4" width="8" height="8" fill="#facc15" />
+          <rect x="3" y="5" width="10" height="6" fill="#eab308" />
+          <rect x="5" y="5" width="6" height="4" fill="#fde047" />
+          <rect x="5" y="9" width="6" height="3" fill="#fef9c3" />
+          <rect x="1" y="6" width="2" height="4" fill="#ca8a04" />
+          <rect x="10" y="6" width="2" height="2" fill="#ffffff" />
+          <rect x="11" y="6" width="1" height="1" fill="#04111f" />
+          <rect x="7" y="13" width="2" height="1" fill="#eab308" />
+        </svg>
+      );
+
+    case 'schooler':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Glowing electric cyan schooling fish */}
+          <rect x="5" y="4" width="6" height="1" fill="#7dd3fc" />
+          <rect x="3" y="5" width="9" height="6" fill="#38e8ff" />
+          <rect x="4" y="6" width="7" height="4" fill="#67f2ff" />
+          <rect x="12" y="6" width="2" height="4" fill="#0ea5e9" />
+          <rect x="14" y="5" width="2" height="6" fill="#38e8ff" />
+          <rect x="2" y="6" width="1" height="4" fill="#0ea5e9" />
+          <rect x="5" y="7" width="1" height="1" fill="#04111f" />
+          <rect x="4" y="6" width="1" height="1" fill="#ffffff" />
+          <rect x="7" y="11" width="3" height="1" fill="#0ea5e9" />
+        </svg>
+      );
+
+    case 'rare':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 20 26"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Iconic glowing crimson-red Giant Squid (exact krillion.io Rare sprite!) */}
+          {/* Flowing upward tentacles */}
+          <rect x="4" y="1" width="1" height="4" fill="#ff3b4f" />
+          <rect x="5" y="4" width="1" height="5" fill="#ff5e6c" />
+          <rect x="7" y="0" width="1" height="5" fill="#ff5e6c" />
+          <rect x="8" y="4" width="1" height="6" fill="#ff3b4f" />
+          <rect x="10" y="2" width="1" height="8" fill="#ff707d" />
+          <rect x="12" y="1" width="1" height="5" fill="#ff5e6c" />
+          <rect x="11" y="5" width="1" height="5" fill="#ff3b4f" />
+          <rect x="14" y="3" width="1" height="5" fill="#ff3b4f" />
+          <rect x="13" y="7" width="1" height="4" fill="#ff5e6c" />
+          <rect x="6" y="8" width="2" height="3" fill="#ff3b4f" />
+          <rect x="12" y="9" width="2" height="2" fill="#ff3b4f" />
+          {/* Head & collar */}
+          <rect x="7" y="11" width="6" height="3" fill="#ff3b4f" />
+          <rect x="8" y="11" width="4" height="2" fill="#ff707d" />
+          {/* Mantle body */}
+          <rect x="7" y="14" width="6" height="6" fill="#e11d48" />
+          <rect x="8" y="14" width="4" height="5" fill="#ff3b4f" />
+          <rect x="9" y="15" width="2" height="3" fill="#ff8590" />
+          {/* Side arrow fins */}
+          <rect x="5" y="18" width="2" height="3" fill="#ff3b4f" />
+          <rect x="13" y="18" width="2" height="3" fill="#ff3b4f" />
+          <rect x="6" y="20" width="8" height="2" fill="#e11d48" />
+          {/* Pointed tail tip */}
+          <rect x="8" y="22" width="4" height="2" fill="#ff3b4f" />
+          <rect x="9" y="24" width="2" height="1" fill="#be123c" />
+        </svg>
+      );
+
+    case 'deep_cut':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Glowing violet abyssal anglerfish */}
+          <rect x="9" y="2" width="3" height="1" fill="#c4b5fd" />
+          <rect x="12" y="3" width="2" height="2" fill="#43e8ff" />
+          <rect x="3" y="5" width="9" height="7" fill="#7c3aed" />
+          <rect x="4" y="6" width="7" height="5" fill="#a78bfa" />
+          <rect x="1" y="6" width="2" height="5" fill="#5b21b6" />
+          <rect x="9" y="6" width="2" height="2" fill="#fef08a" />
+          <rect x="10" y="7" width="1" height="1" fill="#04111f" />
+          <rect x="9" y="10" width="1" height="2" fill="#ffffff" />
+          <rect x="11" y="10" width="1" height="2" fill="#ffffff" />
+        </svg>
+      );
+
+    case 'one_in_a_krillion':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          shapeRendering="crispEdges"
+          className={`pixel-art ${className}`}
+          aria-hidden="true"
+        >
+          {/* Glowing neon pink Krillion sovereign */}
+          <rect x="11" y="2" width="3" height="1" fill="#ff9eb5" />
+          <rect x="10" y="3" width="2" height="1" fill="#ff4f7b" />
+          <rect x="12" y="4" width="3" height="1" fill="#ff9eb5" />
+          <rect x="8" y="4" width="4" height="3" fill="#ff2e63" />
+          <rect x="9" y="4" width="2" height="1" fill="#ff85a2" />
+          <rect x="11" y="5" width="1" height="1" fill="#04111f" />
+          <rect x="11" y="4" width="1" height="1" fill="#ffffff" />
+          <rect x="5" y="5" width="3" height="3" fill="#ff4f7b" />
+          <rect x="6" y="5" width="2" height="1" fill="#ff9eb5" />
+          <rect x="3" y="6" width="3" height="3" fill="#e11d48" />
+          <rect x="1" y="8" width="3" height="2" fill="#be123c" />
+          <rect x="0" y="7" width="2" height="1" fill="#ff4f7b" />
+          <rect x="0" y="10" width="2" height="1" fill="#ff4f7b" />
+          <rect x="5" y="9" width="1" height="2" fill="#ff9eb5" />
+          <rect x="7" y="8" width="1" height="3" fill="#ff9eb5" />
+          <rect x="9" y="7" width="1" height="3" fill="#ff9eb5" />
+        </svg>
+      );
+
+    default:
+      return null;
+  }
+};
+

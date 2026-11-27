@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  ArrowRight,
   Compass,
   Flag,
   History,
@@ -9,7 +8,6 @@ import {
   Infinity as InfinityIcon,
   Loader2,
   Menu,
-  Send,
   Settings,
   Shirt,
   Sparkles,
@@ -56,6 +54,7 @@ import {
 } from './utils/storage';
 import { soundEngine } from './utils/sound';
 import { FullOceanBackdrop } from './components/FullOceanBackdrop';
+import { TierCreatureSprite } from './components/PixelSprites';
 import { DiveSummary } from './components/DiveSummary';
 import {
   ArchiveModal,
@@ -69,30 +68,11 @@ import {
 
 type ScreenState = 'HOME' | 'PLAYING' | 'RESULT_PAUSE' | 'SUMMARY';
 
-interface FloatingBurst {
-  id: number;
-  meters: number;
-  tier: RarityTierId;
-}
-
 interface MilestoneBanner {
   id: number;
   title: string;
   subtitle: string;
   accent: string;
-}
-
-function getSectionTrackPercent(depth: number): number {
-  const stops = [0, 200, 1000, 4000, 6000, 11000];
-  if (depth <= 0) return 0;
-  if (depth >= 11000) return 100;
-  for (let i = 0; i < stops.length - 1; i++) {
-    if (depth >= stops[i] && depth <= stops[i + 1]) {
-      const segProgress = (depth - stops[i]) / (stops[i + 1] - stops[i]);
-      return (i + segProgress) * 20;
-    }
-  }
-  return 100;
 }
 
 export default function App() {
@@ -131,13 +111,12 @@ export default function App() {
 
   // Animation FX State
   const [plungeTrigger, setPlungeTrigger] = useState(0);
-  const [burst, setBurst] = useState<FloatingBurst | null>(null);
   const [banner, setBanner] = useState<MilestoneBanner | null>(null);
   const [displayedDepth, setDisplayedDepth] = useState(0);
+  const [displayedScore, setDisplayedScore] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const endlessFetchInFlightRef = useRef(false);
-  const autoAdvanceTimerRef = useRef<number | null>(null);
   const prevDepthRef = useRef(0);
 
   const todayKey = useMemo(() => getTodayDateKey(), []);
@@ -148,6 +127,10 @@ export default function App() {
     () => outcomes.reduce((sum, o) => sum + o.meters, 0),
     [outcomes]
   );
+  const totalScore = useMemo(
+    () => outcomes.reduce((sum, o) => sum + o.points, 0),
+    [outcomes]
+  );
 
   const currentPrompt = prompts[promptIndex];
   const activeAreaObj = useMemo(
@@ -156,38 +139,31 @@ export default function App() {
   );
   const effectiveDepth = totalDepth + (activeAreaObj ? activeAreaObj.startDepthVisual : 0);
   const currentZone = useMemo(() => getOceanZone(effectiveDepth), [effectiveDepth]);
-  const nextZone = useMemo(() => {
-    const idx = OCEAN_ZONES.findIndex((z) => z.id === currentZone.id);
-    return idx >= 0 && idx < OCEAN_ZONES.length - 1 ? OCEAN_ZONES[idx + 1] : null;
-  }, [currentZone]);
-  const trackPercent = useMemo(
-    () => getSectionTrackPercent(effectiveDepth),
-    [effectiveDepth]
-  );
 
-  // Keep sound engine synced with settings
   useEffect(() => {
     soundEngine.setEnabled(settings.soundEnabled);
   }, [settings.soundEnabled]);
 
-  // Smooth rolling animated depth counter
+  // Smooth rolling animated depth & score counters
   useEffect(() => {
     if (settings.reducedMotion || screen === 'HOME') {
       setDisplayedDepth(totalDepth);
+      setDisplayedScore(totalScore);
       return;
     }
     let frame = 0;
-    const startVal = displayedDepth;
-    const targetVal = totalDepth;
-    if (startVal === targetVal) return;
+    const startDepth = displayedDepth;
+    const startScore = displayedScore;
+    if (startDepth === totalDepth && startScore === totalScore) return;
 
-    const duration = 680;
+    const duration = 640;
     const startTime = performance.now();
 
     const step = (now: number) => {
       const progress = Math.min(1, (now - startTime) / duration);
       const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplayedDepth(Math.round(startVal + (targetVal - startVal) * eased));
+      setDisplayedDepth(Math.round(startDepth + (totalDepth - startDepth) * eased));
+      setDisplayedScore(Math.round(startScore + (totalScore - startScore) * eased));
       if (progress < 1) {
         frame = window.requestAnimationFrame(step);
       }
@@ -195,11 +171,11 @@ export default function App() {
 
     frame = window.requestAnimationFrame(step);
     return () => window.cancelAnimationFrame(frame);
-  }, [totalDepth, settings.reducedMotion, screen]);
+  }, [totalDepth, totalScore, settings.reducedMotion, screen]);
 
-  // Detect Ocean Section & Milestone crossings for celebration banner
+  // Detect Ocean Section & Milestone crossings
   useEffect(() => {
-    if (screen === 'HOME') {
+    if (screen === 'HOME' || screen === 'SUMMARY') {
       prevDepthRef.current = 0;
       setBanner(null);
       return;
@@ -216,14 +192,14 @@ export default function App() {
         setBanner({
           id: Date.now(),
           title: `ENTERING ${nextReachedZone.name.toUpperCase()}`,
-          subtitle: `${nextReachedZone.minDepth.toLocaleString()}m — ${nextReachedZone.tagline}`,
+          subtitle: `-${nextReachedZone.minDepth.toLocaleString()}m · ${nextReachedZone.tagline}`,
           accent: nextReachedZone.accentColor,
         });
       } else if (crossedMilestone) {
         setBanner({
           id: Date.now(),
-          title: `MILESTONE: ${crossedMilestone.label.toUpperCase()}`,
-          subtitle: `${crossedMilestone.depth.toLocaleString()}m — ${crossedMilestone.detail}`,
+          title: `${crossedMilestone.label.toUpperCase()}`,
+          subtitle: `-${crossedMilestone.depth.toLocaleString()}m · ${crossedMilestone.detail}`,
           accent: '#43e8ff',
         });
       }
@@ -233,17 +209,9 @@ export default function App() {
 
   useEffect(() => {
     if (!banner) return;
-    const id = window.setTimeout(() => setBanner(null), 3200);
+    const id = window.setTimeout(() => setBanner(null), 3000);
     return () => window.clearTimeout(id);
   }, [banner]);
-
-  useEffect(() => {
-    return () => {
-      if (autoAdvanceTimerRef.current) {
-        window.clearTimeout(autoAdvanceTimerRef.current);
-      }
-    };
-  }, []);
 
   const updateSettings = useCallback((patch: Partial<PlayerSettings>) => {
     setSettings((prev) => {
@@ -259,13 +227,6 @@ export default function App() {
 
   const handleSelectSkin = useCallback((skinId: KrillSkinId) => {
     setStats((prev) => updateSelectedSkin(prev, skinId));
-  }, []);
-
-  const clearAutoAdvance = useCallback(() => {
-    if (autoAdvanceTimerRef.current) {
-      window.clearTimeout(autoAdvanceTimerRef.current);
-      autoAdvanceTimerRef.current = null;
-    }
   }, []);
 
   // Pre-fetch extra unique prompts in Unlimited mode so it NEVER ends or stalls
@@ -311,7 +272,6 @@ export default function App() {
       packId?: ThemePackId | null;
       areaId?: OceanAreaId | null;
     }) => {
-      clearAutoAdvance();
       soundEngine.playDiveStart();
       setSubmitting(false);
       setMode(opts.nextMode);
@@ -326,14 +286,14 @@ export default function App() {
       setTimeLeft(PROMPT_TIMER_SECONDS);
       setRejectMsg(null);
       setLatestOutcome(null);
-      setBurst(null);
       setBanner(null);
       prevDepthRef.current = 0;
       setDisplayedDepth(0);
+      setDisplayedScore(0);
       setPlungeTrigger((n) => n + 1);
       setScreen('PLAYING');
     },
-    [clearAutoAdvance]
+    []
   );
 
   const startDailyDive = useCallback(() => {
@@ -401,39 +361,35 @@ export default function App() {
 
   const finishDive = useCallback(
     (finalOutcomes: RoundOutcome[]) => {
-      clearAutoAdvance();
       setStats((prev) => recordCompletedDive(prev, mode, finalOutcomes, activeDateKey));
       setScreen('SUMMARY');
     },
-    [activeDateKey, clearAutoAdvance, mode]
+    [activeDateKey, mode]
   );
 
-  const advanceToNextPrompt = useCallback(
-    (nextOutcomes: RoundOutcome[]) => {
-      clearAutoAdvance();
+  const handleDescendNext = useCallback(() => {
+    if (mode !== 'endless' && promptIndex + 1 >= prompts.length) {
+      finishDive(outcomes);
+      return;
+    }
 
-      if (mode !== 'endless' && promptIndex + 1 >= prompts.length) {
-        finishDive(nextOutcomes);
-        return;
-      }
+    const nextIdx = promptIndex + 1;
+    if (mode === 'endless' && nextIdx >= prompts.length) {
+      const refill = getShuffledEndlessPrompts().slice(0, 12);
+      setPrompts((prev) => [...prev, ...refill]);
+    } else if (mode === 'endless') {
+      void ensureEndlessPromptAhead(prompts, nextIdx);
+    }
 
-      const nextIdx = promptIndex + 1;
-      if (mode === 'endless' && nextIdx >= prompts.length) {
-        const refill = getShuffledEndlessPrompts().slice(0, 12);
-        setPrompts((prev) => [...prev, ...refill]);
-      } else if (mode === 'endless') {
-        void ensureEndlessPromptAhead(prompts, nextIdx);
-      }
-
-      setPromptIndex(nextIdx);
-      setAnswer('');
-      setRejectMsg(null);
-      setLatestOutcome(null);
-      setTimeLeft(PROMPT_TIMER_SECONDS);
-      setScreen('PLAYING');
-    },
-    [clearAutoAdvance, ensureEndlessPromptAhead, finishDive, mode, promptIndex, prompts]
-  );
+    soundEngine.playDiveStart();
+    setPlungeTrigger((n) => n + 1);
+    setPromptIndex(nextIdx);
+    setAnswer('');
+    setRejectMsg(null);
+    setLatestOutcome(null);
+    setTimeLeft(PROMPT_TIMER_SECONDS);
+    setScreen('PLAYING');
+  }, [ensureEndlessPromptAhead, finishDive, mode, outcomes, promptIndex, prompts]);
 
   const commitRoundOutcome = useCallback(
     (outcome: RoundOutcome) => {
@@ -445,31 +401,13 @@ export default function App() {
 
       if (outcome.meters > 0) {
         setPlungeTrigger((n) => n + 1);
-        setBurst({
-          id: Date.now(),
-          meters: outcome.meters,
-          tier: outcome.tier,
-        });
       }
 
       if (mode === 'endless') {
         void ensureEndlessPromptAhead(prompts, promptIndex + 1);
       }
-
-      clearAutoAdvance();
-      autoAdvanceTimerRef.current = window.setTimeout(() => {
-        advanceToNextPrompt(nextOutcomes);
-      }, 2200);
     },
-    [
-      advanceToNextPrompt,
-      clearAutoAdvance,
-      ensureEndlessPromptAhead,
-      mode,
-      outcomes,
-      promptIndex,
-      prompts,
-    ]
+    [ensureEndlessPromptAhead, mode, outcomes, promptIndex, prompts]
   );
 
   useEffect(() => {
@@ -492,7 +430,7 @@ export default function App() {
         points: 0,
         meters: 0,
         estimatedPercent: '—',
-        reason: 'Out of oxygen before locking in a valid answer.',
+        reason: 'the clock beat you to it.',
         timeRemaining: 0,
         samplePlankton: currentPrompt.samplePlankton,
         sampleKrillion: currentPrompt.sampleKrillion,
@@ -511,17 +449,18 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [screen, submitting, timeLeft, currentPrompt, commitRoundOutcome]);
 
+  // Press Enter on RESULT_PAUSE to trigger DESCEND ▼
   useEffect(() => {
     if (screen !== 'RESULT_PAUSE') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        advanceToNextPrompt(outcomes);
+        handleDescendNext();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [screen, advanceToNextPrompt, outcomes]);
+  }, [screen, handleDescendNext]);
 
   const handleSubmitAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -620,13 +559,11 @@ export default function App() {
   ]);
 
   const handleReturnHome = useCallback(() => {
-    clearAutoAdvance();
     setSubmitting(false);
     setScreen('HOME');
     setActiveArea(null);
     setBanner(null);
-    setBurst(null);
-  }, [clearAutoAdvance]);
+  }, []);
 
   const handleViewTodayRecord = useCallback(() => {
     if (!todayRecord) {
@@ -643,13 +580,21 @@ export default function App() {
 
   const oxygenPct = Math.max(0, (timeLeft / PROMPT_TIMER_SECONDS) * 100);
   const urgentAir = timeLeft <= 6;
+  const isDiving = screen === 'PLAYING' || screen === 'RESULT_PAUSE';
+
+  // Helper to get square color matching Screenshots 1 & 2
+  const getSquareColor = (tier: RarityTierId) => {
+    if (tier === 'missed') return '#334e68';
+    return TIERS[tier].color;
+  };
 
   return (
     <div className="relative min-h-dvh w-full overflow-x-hidden text-[#e8f6ff] select-none">
-      {/* Full-viewport 60fps retro ocean & sky canvas with section dividers */}
+      {/* Full-viewport 60fps retro ocean & sky canvas */}
       <FullOceanBackdrop
         depth={totalDepth}
         surfaceMode={screen === 'HOME'}
+        summaryMode={screen === 'SUMMARY'}
         selectedBuddy={stats.selectedBuddy}
         selectedSkin={stats.selectedSkin}
         activeArea={activeArea}
@@ -666,8 +611,12 @@ export default function App() {
         />
       )}
 
-      {/* Fixed Top-Left Menu Button */}
-      <div className="fixed left-3 top-3 z-30 flex items-center gap-2">
+      {/* Top-Left Menu Button (matches all 4 screenshots!) */}
+      <div
+        className={`fixed left-3 z-30 flex flex-col items-start gap-2 ${
+          isDiving ? 'top-14 sm:top-20' : 'top-3'
+        }`}
+      >
         <button
           type="button"
           onClick={() => setDrawerOpen(true)}
@@ -678,21 +627,37 @@ export default function App() {
           <Menu className="h-4 w-4" />
         </button>
 
-        {screen !== 'HOME' && (
+        {isDiving && mode === 'endless' && (
+          <button
+            type="button"
+            onClick={() => finishDive(outcomes)}
+            className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#091322]/90 px-2.5 py-1.5 font-pixel text-[9px] tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
+            title="Surface and save your Unlimited dive score"
+          >
+            <Flag className="h-3 w-3" />
+            <span>Save &amp; End</span>
+          </button>
+        )}
+
+        {isDiving && mode !== 'endless' && (
           <button
             type="button"
             onClick={handleReturnHome}
-            className="pixel-icon-btn flex h-9 items-center gap-1.5 px-2.5 font-pixel text-[10px] tracking-wider whitespace-nowrap text-[#e8f6ff] uppercase transition"
+            className="pixel-icon-btn flex h-8 w-9 items-center justify-center text-[#9bc6db] transition hover:text-white"
             title="Return to Surface"
+            aria-label="Return to Surface"
           >
-            <Home className="h-3.5 w-3.5 text-[#43e8ff]" />
-            <span className="hidden sm:inline">Surface</span>
+            <Home className="h-3.5 w-3.5" />
           </button>
         )}
       </div>
 
-      {/* Fixed Top-Right 3-Button Vertical Stack (Sound, Settings, Wardrobe) */}
-      <div className="fixed right-3 top-3 z-30 flex flex-col gap-1.5">
+      {/* Top-Right Controls: 3-button stack on HOME/SUMMARY, single Sound button during DIVE (exact Screenshots 1, 2 & 4!) */}
+      <div
+        className={`fixed right-3 z-30 flex flex-col gap-1.5 ${
+          isDiving ? 'top-14 sm:top-20' : 'top-3'
+        }`}
+      >
         <button
           type="button"
           onClick={() => updateSettings({ soundEnabled: !settings.soundEnabled })}
@@ -706,121 +671,140 @@ export default function App() {
             <VolumeX className="h-4 w-4 text-[#ff7b9c]" />
           )}
         </button>
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
-          aria-label="Open logbook and settings"
-          title="Logbook & Settings"
-        >
-          <Settings className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setWardrobeOpen(true)}
-          className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
-          aria-label="Open wardrobe and buddies"
-          title="Wardrobe & Aquarium"
-        >
-          <Shirt className="h-4 w-4" />
-        </button>
+
+        {!isDiving && (
+          <>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
+              aria-label="Open logbook and settings"
+              title="Logbook & Settings"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setWardrobeOpen(true)}
+              className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
+              aria-label="Open wardrobe and buddies"
+              title="Wardrobe & Aquarium"
+            >
+              <Shirt className="h-4 w-4" />
+            </button>
+          </>
+        )}
       </div>
 
-      {/* Left-Side Vertical Ocean Sections Column (Desktop/Tablet during active dive) */}
-      {(screen === 'PLAYING' || screen === 'RESULT_PAUSE') && (
-        <aside
-          aria-label="Ocean depth sections"
-          className="pointer-events-none fixed left-3 top-1/2 z-20 hidden w-38 -translate-y-1/2 lg:block"
-        >
-          <div className="border border-[#43e8ff]/40 bg-[#051322]/80 p-2.5 backdrop-blur-xs">
-            <div className="mb-2 flex items-center justify-between font-pixel text-[9px] tracking-widest text-[#43e8ff] uppercase">
-              <span>SECTIONS</span>
-              <span className="font-mono text-[9px] text-[#95bfd4] tabular-nums">
-                -{displayedDepth.toLocaleString()}m
-              </span>
+      {/* Top-Center Floating 3-Part Diving HUD (EXACT match to Screenshots 1 & 2!) */}
+      {isDiving && (
+        <header className="fixed left-1/2 top-0 z-20 flex w-full max-w-2xl -translate-x-1/2 items-start justify-center gap-4 px-4 sm:gap-10">
+          {/* DEPTH pill */}
+          <div className="min-w-[104px] rounded-b-lg border-x border-b border-[#1c3e5e]/60 bg-[#061526]/82 px-3.5 py-2 backdrop-blur-xs sm:min-w-[126px]">
+            <div className="font-mono text-[9px] tracking-[0.22em] text-[#7ea7bf] uppercase">
+              DEPTH
             </div>
-
-            <div className="relative flex flex-col gap-1 pl-3.5">
-              {/* Vertical track spine */}
-              <div className="absolute bottom-1 left-1 top-1 w-1 bg-[#0b2740]">
-                <div
-                  className="w-full bg-[#43e8ff] transition-all duration-700"
-                  style={{ height: `${trackPercent}%` }}
-                />
-                {/* Live glowing Krill position marker */}
-                <div
-                  className="absolute -left-1 h-3 w-3 -translate-y-1/2 border border-white bg-[#ff4f7b] shadow-[0_0_8px_#ff4f7b] transition-all duration-700"
-                  style={{ top: `${trackPercent}%` }}
-                />
-              </div>
-
-              {OCEAN_ZONES.map((z) => {
-                const isCurrent = currentZone.id === z.id;
-                const isPassed = effectiveDepth >= z.minDepth;
-                return (
-                  <div
-                    key={z.id}
-                    className={`border px-2 py-1.5 transition ${
-                      isCurrent
-                        ? 'bg-[#0c2d4a]/95'
-                        : isPassed
-                          ? 'bg-[#071c30]/75 opacity-85'
-                          : 'border-transparent bg-[#04101c]/55 opacity-45'
-                    }`}
-                    style={
-                      isCurrent
-                        ? {
-                            borderColor: z.accentColor,
-                            boxShadow: `0 0 12px ${z.accentColor}33`,
-                          }
-                        : isPassed
-                          ? { borderColor: `${z.accentColor}44` }
-                          : undefined
-                    }
-                  >
-                    <div
-                      className="font-pixel text-[9px] uppercase"
-                      style={{ color: isPassed ? z.accentColor : '#6e94ab' }}
-                    >
-                      {z.name.replace(' Zone', '').replace(' Trench', '')}
-                    </div>
-                    <div className="font-mono text-[9px] text-[#83b0c7] tabular-nums">
-                      {z.minDepth.toLocaleString()}m
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="mt-0.5 font-pixel text-lg leading-none text-[#43e8ff] drop-shadow-[0_0_8px_rgba(67,232,255,0.55)] tabular-nums sm:text-xl">
+              {displayedDepth.toLocaleString()}m
             </div>
           </div>
-        </aside>
+
+          {/* Center Prompt Squares + PROMPT X OF 7 */}
+          <div className="flex flex-col items-center pt-2.5">
+            <div className="flex items-center gap-1.5">
+              {mode !== 'endless' ? (
+                Array.from({ length: prompts.length }).map((_, idx) => {
+                  const done = outcomes[idx];
+                  const isCurrent = idx === promptIndex;
+                  return (
+                    <div
+                      key={idx}
+                      className="h-2.5 w-2.5 transition-all"
+                      style={{
+                        backgroundColor: done
+                          ? getSquareColor(done.tier)
+                          : isCurrent
+                            ? '#ff4f7b'
+                            : 'rgba(42, 72, 98, 0.55)',
+                        boxShadow: isCurrent
+                          ? '0 0 8px rgba(255, 79, 123, 0.8)'
+                          : undefined,
+                      }}
+                    />
+                  );
+                })
+              ) : (
+                <>
+                  {outcomes.slice(-6).map((o, i) => (
+                    <div
+                      key={`${o.promptId}-${i}`}
+                      className="h-2.5 w-2.5"
+                      style={{ backgroundColor: getSquareColor(o.tier) }}
+                    />
+                  ))}
+                  <div
+                    className="h-2.5 w-2.5"
+                    style={{
+                      backgroundColor: '#ff4f7b',
+                      boxShadow: '0 0 8px rgba(255, 79, 123, 0.8)',
+                    }}
+                  />
+                </>
+              )}
+            </div>
+            <div className="mt-1.5 font-mono text-[9px] tracking-[0.22em] text-[#8ab4cb] uppercase tabular-nums">
+              {mode === 'endless'
+                ? `PROMPT #${promptIndex + 1} · ∞`
+                : `PROMPT ${promptIndex + 1} OF ${prompts.length}`}
+            </div>
+            <div
+              className="mt-0.5 font-mono text-[8px] tracking-[0.2em] uppercase opacity-80"
+              style={{ color: currentZone.accentColor }}
+            >
+              {activeAreaObj ? activeAreaObj.name : currentZone.name}
+            </div>
+          </div>
+
+          {/* SCORE pill */}
+          <div className="min-w-[104px] rounded-b-lg border-x border-b border-[#1c3e5e]/60 bg-[#061526]/82 px-3.5 py-2 text-right backdrop-blur-xs sm:min-w-[126px]">
+            <div className="font-mono text-[9px] tracking-[0.22em] text-[#7ea7bf] uppercase">
+              SCORE
+            </div>
+            <div className="mt-0.5 font-pixel text-lg leading-none text-[#ff4f7b] drop-shadow-[0_0_8px_rgba(255,79,123,0.55)] tabular-nums sm:text-xl">
+              {displayedScore}
+            </div>
+          </div>
+        </header>
       )}
 
-      {/* Zone & Milestone Celebration Banner */}
+      {/* Zone & Milestone Celebration Toast */}
       <AnimatePresence>
-        {banner && screen !== 'HOME' && (
+        {banner && isDiving && (
           <motion.div
             key={banner.id}
-            initial={{ opacity: 0, y: -28 }}
+            initial={{ opacity: 0, y: -16 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-            className="pointer-events-none fixed left-1/2 top-4 z-30 w-[90vw] max-w-md -translate-x-1/2 border-2 bg-[#061524]/95 px-4 py-2.5 text-center shadow-[0_0_24px_rgba(67,232,255,0.28)]"
+            exit={{ opacity: 0, y: -14 }}
+            transition={{ duration: 0.25 }}
+            className="pointer-events-none fixed left-1/2 top-20 z-30 w-[88vw] max-w-sm -translate-x-1/2 border bg-[#051220]/90 px-3.5 py-2 text-center backdrop-blur-xs"
             style={{ borderColor: banner.accent }}
           >
             <div
-              className="flex items-center justify-center gap-1.5 font-pixel text-xs tracking-widest uppercase"
+              className="flex items-center justify-center gap-1.5 font-pixel text-[10px] tracking-widest uppercase"
               style={{ color: banner.accent }}
             >
-              <Sparkles className="h-3.5 w-3.5" />
+              <Sparkles className="h-3 w-3" />
               <span>{banner.title}</span>
             </div>
-            <div className="mt-0.5 text-[11px] text-[#c7e6f5]">{banner.subtitle}</div>
+            <div className="mt-0.5 font-mono text-[10px] text-[#b4d6e8]">
+              {banner.subtitle}
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
 
       {/* Main Content Layer */}
-      <main className="relative z-10 flex min-h-dvh w-full flex-col px-4">
+      <main className="relative z-10 flex min-h-dvh w-full flex-col">
         <AnimatePresence mode="wait">
           {/* ==================== SURFACE HOME SCREEN ==================== */}
           {screen === 'HOME' && (
@@ -830,7 +814,7 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0, y: -26 }}
               transition={{ duration: 0.28 }}
-              className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col justify-between pb-8 pt-16 sm:pt-20"
+              className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col justify-between px-4 pb-8 pt-16 sm:pt-20"
             >
               {/* Sky Header Zone */}
               <div className="flex flex-col items-center text-center">
@@ -860,14 +844,13 @@ export default function App() {
                 </motion.p>
               </div>
 
-              {/* Below-Waterline Interactive Console (clean without Puffer Party) */}
+              {/* Below-Waterline Interactive Console */}
               <motion.div
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: 0.15, duration: 0.38, ease: [0.16, 1, 0.3, 1] }}
                 className="mx-auto mt-auto flex w-full max-w-[540px] flex-col pt-44 sm:pt-52"
               >
-                {/* How to Play link */}
                 <div className="mb-3 flex items-center justify-between">
                   <button
                     type="button"
@@ -884,7 +867,7 @@ export default function App() {
                       onClick={handleViewTodayRecord}
                       className="font-mono text-[11px] text-[#34d399] underline decoration-[#34d399]/50 underline-offset-4 hover:text-white"
                     >
-                      Today: {todayRecord.depth.toLocaleString()}m
+                      Today: {todayRecord.points} pts (-{todayRecord.depth.toLocaleString()}m)
                     </button>
                   )}
                 </div>
@@ -953,367 +936,211 @@ export default function App() {
             </motion.section>
           )}
 
-          {/* ==================== UNDERWATER GAMEPLAY SCREEN ==================== */}
-          {(screen === 'PLAYING' || screen === 'RESULT_PAUSE') && currentPrompt && (
+          {/* ==================== OPEN-OCEAN PROMPT SCREEN ==================== */}
+          {screen === 'PLAYING' && currentPrompt && (
             <motion.section
-              key="gameplay-screen"
-              initial={{ opacity: 0, y: 24 }}
+              key={`play-${currentPrompt.id}-${promptIndex}`}
+              initial={{ opacity: 0, y: 18 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -20 }}
-              transition={{ duration: 0.25 }}
-              className="mx-auto flex min-h-dvh w-full max-w-xl flex-col justify-center py-16"
+              exit={{ opacity: 0, y: -16 }}
+              transition={{ duration: 0.24 }}
+              className="mx-auto flex min-h-dvh w-full max-w-xl flex-col items-center justify-center px-6 py-24 text-center"
             >
-              {/* Mobile/Compact Ocean Sections Strip (hidden on lg where vertical sidebar shines) */}
-              <div className="mb-2.5 grid grid-cols-5 gap-1 lg:hidden">
-                {OCEAN_ZONES.map((z) => {
-                  const isCurrent = currentZone.id === z.id;
-                  const isPassed = effectiveDepth >= z.minDepth;
-                  return (
-                    <div
-                      key={z.id}
-                      className={`border px-1.5 py-1 text-center ${
-                        isCurrent
-                          ? 'bg-[#0b2a47]/90'
-                          : isPassed
-                            ? 'bg-[#061829]/80 opacity-80'
-                            : 'border-[#1d3c57]/60 bg-[#04101c]/65 opacity-45'
-                      }`}
-                      style={
-                        isPassed
-                          ? { borderColor: isCurrent ? z.accentColor : `${z.accentColor}55` }
-                          : undefined
-                      }
-                    >
-                      <div
-                        className="truncate font-pixel text-[8px] uppercase"
-                        style={{ color: isPassed ? z.accentColor : '#6e94ab' }}
-                      >
-                        {z.name.replace(' Zone', '').replace(' Trench', '')}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Top Underwater Telemetry Bar */}
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border border-[#43e8ff]/45 bg-[#051423]/82 px-4 py-3 backdrop-blur-xs">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-pixel text-[11px] tracking-wider text-[#43e8ff] uppercase">
-                      {modeLabel}
-                    </span>
-                    <span
-                      className="border px-1.5 py-0.5 font-pixel text-[9px] uppercase"
-                      style={{
-                        borderColor: currentZone.accentColor,
-                        color: currentZone.accentColor,
-                        backgroundColor: `${currentZone.accentColor}1a`,
-                      }}
-                    >
-                      {currentZone.name}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#95bfd4] tabular-nums">
-                    <span>
-                      {mode === 'endless'
-                        ? `Prompt #${promptIndex + 1} (∞)`
-                        : `Prompt ${promptIndex + 1} / ${prompts.length}`}
-                    </span>
-                    {nextZone && (
-                      <>
-                        <span>·</span>
-                        <span>
-                          Next:{' '}
-                          <strong style={{ color: nextZone.accentColor }}>
-                            {nextZone.name}
-                          </strong>{' '}
-                          in {Math.max(0, nextZone.minDepth - effectiveDepth).toLocaleString()}m
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <div className="text-right">
-                    <div className="font-arcade text-xl text-white tabular-nums sm:text-2xl">
-                      {displayedDepth.toLocaleString()}m
-                    </div>
-                    <div className="text-[10px] tracking-wider text-[#7ca9c2] uppercase tabular-nums">
-                      DEPTH
-                    </div>
-                  </div>
-
-                  {mode === 'endless' && (
-                    <button
-                      type="button"
-                      onClick={() => finishDive(outcomes)}
-                      className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#ff4f7b]/20 px-3 py-2 font-pixel text-[10px] tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
-                      title="End your Unlimited dive and save your depth record"
-                    >
-                      <Flag className="h-3.5 w-3.5" />
-                      <span>Surface &amp; Save</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Progress Strip */}
-              <div className="mb-3 flex items-center gap-1.5">
-                {mode !== 'endless' ? (
-                  Array.from({ length: prompts.length }).map((_, idx) => {
-                    const done = outcomes[idx];
-                    const isCurrent = idx === promptIndex;
-                    const tierObj = done ? TIERS[done.tier] : null;
-                    return (
-                      <div
-                        key={idx}
-                        className={`flex h-6 flex-1 items-center justify-center border font-mono text-[10px] font-bold transition tabular-nums ${
-                          isCurrent
-                            ? 'border-[#43e8ff] bg-[#43e8ff]/20 text-white'
-                            : done && tierObj
-                              ? ''
-                              : 'border-[#224461] bg-[#061524]/70 text-[#4f7c96]'
-                        }`}
-                        style={
-                          done && tierObj
-                            ? {
-                                borderColor: tierObj.color,
-                                backgroundColor: `${tierObj.color}28`,
-                                color: tierObj.color,
-                              }
-                            : undefined
-                        }
-                      >
-                        {done
-                          ? settings.colorblindSymbols
-                            ? TIERS[done.tier].symbol
-                            : `+${done.meters}`
-                          : idx + 1}
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="flex w-full items-center justify-between gap-2 border border-[#ff4f7b]/35 bg-[#061524]/80 px-3 py-1.5 text-[11px] text-[#a8cfe2]">
-                    <div className="flex items-center gap-1.5 overflow-x-auto">
-                      <span className="shrink-0 font-pixel text-[10px] text-[#ff7b9c] uppercase">
-                        ENDLESS:
-                      </span>
-                      {outcomes.length === 0 ? (
-                        <span className="text-[#6f9bb3]">
-                          Dive through every ocean section — never resets after 7 turns
-                        </span>
-                      ) : (
-                        outcomes.slice(-10).map((o, i) => (
-                          <span
-                            key={`${o.promptId}-${i}`}
-                            className="shrink-0 border px-1.5 py-0.5 font-mono text-[10px] tabular-nums"
-                            style={{
-                              borderColor: `${TIERS[o.tier].color}88`,
-                              color: TIERS[o.tier].color,
-                              backgroundColor: `${TIERS[o.tier].color}1c`,
-                            }}
-                          >
-                            +{o.meters}m
-                          </span>
-                        ))
-                      )}
-                    </div>
-                    {fetchingEndless && (
-                      <span className="shrink-0 text-[10px] text-[#43e8ff]">
-                        Charting deeper...
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Floating +Xm Rarity Burst */}
-              <div className="relative">
-                {burst && (
-                  <div
-                    key={burst.id}
-                    className="animate-float-burst pointer-events-none absolute -top-12 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap font-arcade text-xl drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] sm:text-2xl"
-                    style={{ color: TIERS[burst.tier].color }}
+              {/* Minimal Floating Oxygen Bar & Seconds */}
+              <div className="mb-6 w-full max-w-xs">
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] tracking-[0.2em] uppercase">
+                  <span className="text-[#78a6bf]">OXYGEN</span>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      urgentAir ? 'text-[#ff4f7b]' : 'text-[#43e8ff]'
+                    }`}
                   >
-                    +{burst.meters}m!
-                  </div>
+                    {timeLeft}s
+                  </span>
+                </div>
+                <div className="h-1 w-full overflow-hidden bg-[#102b45]/80">
+                  <div
+                    className="h-full transition-all duration-700 ease-linear"
+                    style={{
+                      width: `${oxygenPct}%`,
+                      backgroundColor: urgentAir ? '#ff4f7b' : '#43e8ff',
+                      boxShadow: urgentAir
+                        ? '0 0 8px #ff4f7b'
+                        : '0 0 8px #43e8ff',
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Open-Ocean Prompt Title */}
+              <h2 className="font-pixel text-2xl leading-snug tracking-wide text-white drop-shadow-[0_2px_14px_rgba(0,0,0,0.85)] sm:text-3xl">
+                {currentPrompt.text}
+              </h2>
+              {currentPrompt.hint && (
+                <p className="mt-2 font-mono text-xs text-[#7eaac2]">
+                  {currentPrompt.hint}
+                </p>
+              )}
+
+              {/* Sleek Translucent Answer Input */}
+              <form
+                key={shakeKey}
+                onSubmit={handleSubmitAnswer}
+                className={`mt-8 w-full max-w-md ${rejectMsg ? 'animate-shake' : ''}`}
+              >
+                <div className="flex flex-col gap-3 sm:flex-row">
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    value={answer}
+                    onChange={(e) => {
+                      setAnswer(e.target.value);
+                      if (rejectMsg) setRejectMsg(null);
+                    }}
+                    placeholder="type a rare answer..."
+                    disabled={submitting}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className={`w-full flex-1 border-2 bg-[#04101d]/80 px-4 py-3.5 text-center font-mono text-sm text-white placeholder-[#537e99] backdrop-blur-xs transition focus:outline-none sm:text-left sm:text-base ${
+                      rejectMsg
+                        ? 'border-[#ff4f7b]'
+                        : 'border-[#2d5e82] focus:border-[#43e8ff]'
+                    }`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={submitting || !answer.trim()}
+                    className="cyan-box inline-flex items-center justify-center gap-2 px-6 py-3.5 font-pixel text-xs tracking-[0.2em] whitespace-nowrap text-white uppercase transition disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {submitting ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
+                        <span>JUDGING</span>
+                      </>
+                    ) : (
+                      <span>DROP ▼</span>
+                    )}
+                  </button>
+                </div>
+
+                {rejectMsg ? (
+                  <p className="mt-3 font-mono text-xs text-[#ff7b9c]">{rejectMsg}</p>
+                ) : (
+                  <p className="mt-3 font-mono text-[11px] text-[#648ea6]">
+                    {fetchingEndless
+                      ? 'charting deeper waters...'
+                      : 'rarer valid answers sink deeper · wrong guesses bounce back'}
+                  </p>
                 )}
+              </form>
+            </motion.section>
+          )}
 
-                {/* Active Prompt / Result Card (translucent so ocean sections & Pip stay visible) */}
+          {/* ==================== OPEN-OCEAN RESULT REVEAL (EXACT Screenshots 1, 2 & 3!) ==================== */}
+          {screen === 'RESULT_PAUSE' && latestOutcome && (
+            <motion.section
+              key={`result-${latestOutcome.promptId}-${promptIndex}`}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, y: -24 }}
+              transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+              className="mx-auto flex min-h-dvh w-full max-w-xl flex-col items-center justify-center px-6 pb-28 pt-20 text-center"
+            >
+              {/* Floating Pixel Tier Creature (e.g. glowing crimson Red Squid for RARE!) */}
+              {latestOutcome.tier !== 'missed' && (
                 <motion.div
-                  key={`${currentPrompt.id}-${promptIndex}-${shakeKey}`}
-                  initial={{ opacity: 0, scale: 0.98 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.18 }}
-                  className={`border-2 bg-[#051423]/84 p-5 shadow-[0_0_32px_rgba(67,232,255,0.18)] backdrop-blur-xs sm:p-6 ${
-                    rejectMsg ? 'animate-shake border-[#ff4f7b]' : 'border-[#43e8ff]'
-                  }`}
+                  initial={{ opacity: 0, y: 12, scale: 0.85 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+                  className="mb-4"
+                  style={{
+                    filter: `drop-shadow(0 0 18px ${TIERS[latestOutcome.tier].color})`,
+                  }}
                 >
-                  {/* Oxygen Timer Bar */}
-                  <div className="mb-4">
-                    <div className="mb-1.5 flex items-center justify-between text-xs">
-                      <span className="font-pixel text-[10px] tracking-widest text-[#7eb2cb] uppercase">
-                        OXYGEN REMAINING
-                      </span>
-                      <span
-                        className={`font-mono text-sm font-bold tabular-nums ${
-                          urgentAir ? 'text-[#ff4f7b]' : 'text-[#43e8ff]'
-                        }`}
-                      >
-                        {timeLeft}s
-                      </span>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden bg-[#0a2238]">
-                      <div
-                        className="h-full transition-all duration-700 ease-linear"
-                        style={{
-                          width: `${oxygenPct}%`,
-                          backgroundColor: urgentAir ? '#ff4f7b' : '#43e8ff',
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Prompt Question */}
-                  <h2 className="font-pixel text-lg leading-snug text-white sm:text-2xl">
-                    {currentPrompt.text}
-                  </h2>
-                  {currentPrompt.hint && (
-                    <p className="mt-1.5 text-xs text-[#80aec6]">{currentPrompt.hint}</p>
-                  )}
-
-                  {/* Input Form vs. Result Reveal */}
-                  {screen === 'PLAYING' ? (
-                    <form onSubmit={handleSubmitAnswer} className="mt-5">
-                      <div className="flex flex-col gap-2.5 sm:flex-row">
-                        <input
-                          ref={inputRef}
-                          type="text"
-                          value={answer}
-                          onChange={(e) => {
-                            setAnswer(e.target.value);
-                            if (rejectMsg) setRejectMsg(null);
-                          }}
-                          placeholder="Type the rarest valid answer..."
-                          disabled={submitting}
-                          autoComplete="off"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="w-full flex-1 border-2 border-[#316387] bg-[#040f1a]/90 px-4 py-3 font-mono text-sm text-white placeholder-[#56819c] transition focus:border-[#43e8ff] focus:outline-none sm:text-base"
-                        />
-                        <button
-                          type="submit"
-                          disabled={submitting || !answer.trim()}
-                          className="inline-flex items-center justify-center gap-2 border-2 border-[#43e8ff] bg-[#0c3152] px-5 py-3 font-pixel text-xs tracking-wider whitespace-nowrap text-white uppercase transition hover:bg-[#43e8ff] hover:text-[#041421] disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {submitting ? (
-                            <>
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                              <span>Judging</span>
-                            </>
-                          ) : (
-                            <>
-                              <span>Drop</span>
-                              <Send className="h-3.5 w-3.5" />
-                            </>
-                          )}
-                        </button>
-                      </div>
-
-                      {rejectMsg ? (
-                        <p className="mt-2.5 text-xs font-medium text-[#ff7b9c]">
-                          {rejectMsg}
-                        </p>
-                      ) : (
-                        <p className="mt-2.5 text-[11px] text-[#6d9ab2]">
-                          Invalid answers bounce back with no penalty — keep trying before oxygen hits 0s.
-                        </p>
-                      )}
-                    </form>
-                  ) : (
-                    latestOutcome && (
-                      <motion.div
-                        initial={{ opacity: 0, y: 8 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ duration: 0.2 }}
-                        className="mt-5 border-2 p-4"
-                        style={{
-                          borderColor: TIERS[latestOutcome.tier].color,
-                          backgroundColor: `${TIERS[latestOutcome.tier].color}16`,
-                        }}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <div
-                              className="font-pixel text-sm tracking-wider uppercase"
-                              style={{ color: TIERS[latestOutcome.tier].color }}
-                            >
-                              {settings.colorblindSymbols
-                                ? `${TIERS[latestOutcome.tier].symbol} `
-                                : `${TIERS[latestOutcome.tier].emoji} `}
-                              {TIERS[latestOutcome.tier].label}
-                            </div>
-                            <div className="mt-1 font-mono text-base font-bold text-white">
-                              {latestOutcome.canonicalName || 'Surfaced (Time Expired)'}
-                            </div>
-                          </div>
-
-                          <div className="text-right font-mono tabular-nums">
-                            <div
-                              className="font-arcade text-xl"
-                              style={{ color: TIERS[latestOutcome.tier].color }}
-                            >
-                              +{latestOutcome.meters}m
-                            </div>
-                            <div className="text-[11px] text-[#b4d9eb]">
-                              {latestOutcome.points} pts · ~{latestOutcome.estimatedPercent}
-                            </div>
-                          </div>
-                        </div>
-
-                        <p className="mt-2 text-xs text-[#cce8f5]">
-                          {latestOutcome.reason}
-                        </p>
-
-                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3">
-                          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#94bfd4]">
-                            <span>
-                              Common:{' '}
-                              <strong className="text-white">
-                                {latestOutcome.samplePlankton}
-                              </strong>
-                            </span>
-                            <span>
-                              Deep Gem:{' '}
-                              <strong className="text-[#ff8aa8]">
-                                {latestOutcome.sampleKrillion}
-                              </strong>
-                            </span>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => advanceToNextPrompt(outcomes)}
-                            className="inline-flex items-center gap-1.5 border border-[#43e8ff] bg-[#0a2b47] px-3.5 py-1.5 font-pixel text-[10px] tracking-wider whitespace-nowrap text-white uppercase transition hover:bg-[#43e8ff] hover:text-[#041421]"
-                          >
-                            <span>
-                              {mode !== 'endless' && promptIndex + 1 >= prompts.length
-                                ? 'View Debrief'
-                                : 'Next Prompt'}
-                            </span>
-                            <ArrowRight className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </motion.div>
-                    )
-                  )}
+                  <TierCreatureSprite tier={latestOutcome.tier} size={64} />
                 </motion.div>
+              )}
+
+              {/* Wide-spaced Glowing Pixel Tier Title */}
+              <h2
+                className="font-pixel text-2xl tracking-[0.26em] uppercase sm:text-4xl"
+                style={{
+                  color:
+                    latestOutcome.tier === 'missed'
+                      ? '#5b7694'
+                      : TIERS[latestOutcome.tier].color,
+                  textShadow:
+                    latestOutcome.tier === 'missed'
+                      ? '0 0 14px rgba(91, 118, 148, 0.35)'
+                      : `0 0 22px ${TIERS[latestOutcome.tier].color}99`,
+                }}
+              >
+                {latestOutcome.tier === 'missed'
+                  ? 'NOTHING LANDED'
+                  : `${
+                      settings.colorblindSymbols
+                        ? `${TIERS[latestOutcome.tier].symbol} `
+                        : ''
+                    }${TIERS[latestOutcome.tier].label}`}
+              </h2>
+
+              {/* Quoted Answer or "-" */}
+              <div className="mt-4 font-mono text-base font-bold tracking-wide text-white sm:text-lg">
+                {latestOutcome.canonicalName
+                  ? `“${latestOutcome.canonicalName}”`
+                  : '-'}
+              </div>
+
+              {/* +PTS · sink Xm */}
+              <div className="mt-3 font-mono text-sm font-bold tracking-wider tabular-nums sm:text-base">
+                {latestOutcome.tier === 'missed' ? (
+                  <span className="text-[#5e7c99]">+0 PTS</span>
+                ) : (
+                  <>
+                    <span style={{ color: TIERS[latestOutcome.tier].color }}>
+                      +{latestOutcome.points} PTS
+                    </span>
+                    <span className="mx-2 text-[#7ca6be]">·</span>
+                    <span className="text-[#e8f6ff]">
+                      sink {latestOutcome.meters.toLocaleString()}m
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Witty Reason Line */}
+              <p className="mt-3 max-w-md font-mono text-xs tracking-wide text-[#7ca4be]">
+                {latestOutcome.reason}
+              </p>
+
+              {/* Subtle Common vs Deep Gem footnote */}
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 font-mono text-[10px] text-[#527a94]">
+                <span>common: {latestOutcome.samplePlankton}</span>
+                <span>deep gem: {latestOutcome.sampleKrillion}</span>
+              </div>
+
+              {/* Bottom-Center Glowing Cyan DESCEND ▼ CTA (EXACT Screenshots 1 & 2!) */}
+              <div className="fixed bottom-6 left-1/2 z-30 -translate-x-1/2">
+                <button
+                  type="button"
+                  onClick={handleDescendNext}
+                  className="cyan-box group inline-flex items-center justify-center gap-3 px-8 py-3.5 font-pixel text-xs tracking-[0.24em] whitespace-nowrap text-white uppercase transition sm:text-sm"
+                >
+                  <span>
+                    {mode !== 'endless' && promptIndex + 1 >= prompts.length
+                      ? 'VIEW DEBRIEF'
+                      : 'DESCEND'}
+                  </span>
+                  <span className="text-[11px] transition-transform duration-200 group-hover:translate-y-0.5">
+                    ▼
+                  </span>
+                </button>
               </div>
             </motion.section>
           )}
 
-          {/* ==================== DIVE SUMMARY SCREEN ==================== */}
+          {/* ==================== DIVE SUMMARY SCREEN (EXACT Screenshot 4!) ==================== */}
           {screen === 'SUMMARY' && (
             <motion.section
               key="summary-screen"
