@@ -1,0 +1,6 @@
+{
+  "name": "Krillion",
+  "description": "The daily reverse-trivia ocean dive game. Think of the rarest valid answer to 7 prompts and sink your krill 7,000 meters into the deep.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

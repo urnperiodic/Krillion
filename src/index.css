@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+@theme {
+  --font-arcade: "Press Start 2P", monospace;
+  --font-display: "Silkscreen", monospace;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-sans: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-krill-pink: #ff4f7b;
+  --color-krill-coral: #ff6b4a;
+  --color-krill-cyan: #43e8ff;
+  --color-abyss: #061321;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-mono);
+    background-color: #05101b;
+    color: #e8f6ff;
+    overflow-x: hidden;
+  }
+
+  button,
+  a,
+  input {
+    outline-color: #43e8ff;
+  }
+}
+
+.font-arcade {
+  font-family: var(--font-arcade);
+}
+
+.font-pixel {
+  font-family: var(--font-display);
+}
+
+.pixel-art {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Signature Krillion chromatic pink + cyan pixel logo */
+.krillion-logo {
+  font-family: var(--font-arcade);
+  color: #ffffff;
+  letter-spacing: 0.14em;
+  text-shadow:
+    -3px 3px 0 #ff4f7b,
+    3px -2px 0 #43e8ff,
+    -1px -1px 0 #43e8ff,
+    2px 2px 0 #ff4f7b;
+}
+
+.krillion-subtitle {
+  font-family: var(--font-display);
+  color: #36c9eb;
+  letter-spacing: 0.28em;
+  text-shadow: 0 2px 0 rgba(10, 42, 68, 0.35);
+}
+
+/* Subtle CRT horizontal scanline overlay matching krillion.io */
+.crt-scanlines {
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0) 0px,
+    rgba(255, 255, 255, 0) 2px,
+    rgba(6, 20, 36, 0.09) 2px,
+    rgba(6, 20, 36, 0.09) 4px
+  );
+}
+
+/* Crisp glowing cyan pixel-border box */
+.cyan-box {
+  background-color: rgba(7, 22, 38, 0.88);
+  border: 2px solid #43e8ff;
+  box-shadow:
+    0 0 18px rgba(67, 232, 255, 0.22),
+    inset 0 0 14px rgba(67, 232, 255, 0.08);
+}
+
+.cyan-box:hover {
+  background-color: rgba(11, 32, 54, 0.94);
+  box-shadow:
+    0 0 26px rgba(67, 232, 255, 0.38),
+    inset 0 0 18px rgba(67, 232, 255, 0.14);
+}
+
+.pixel-icon-btn {
+  background-color: rgba(45, 65, 84, 0.78);
+  border: 2px solid rgba(15, 28, 42, 0.85);
+  box-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.pixel-icon-btn:hover {
+  background-color: rgba(58, 86, 112, 0.92);
+  border-color: #43e8ff;
+}
+
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-7px); }
+  40% { transform: translateX(7px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(4px); }
+}
+
+.animate-shake {
+  animation: shake 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes floatBurst {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.85);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(0px) scale(1.06);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-24px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-44px) scale(0.95);
+  }
+}
+
+.animate-float-burst {
+  animation: floatBurst 1.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-shake,
+  .animate-float-burst {
+    animation: none !important;
+  }
+}

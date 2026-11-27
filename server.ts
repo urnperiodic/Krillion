@@ -1,0 +1,471 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { findPromptById } from './src/data/prompts.ts';
+import { TIERS } from './src/data/ocean.ts';
+import type { JudgeResult, RarityTierId } from './src/types/game.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+// Consistent judge cache so repeat obscure answers return identical scores
+const judgeCache = new Map<string, JudgeResult>();
+
+function normalizeAnswer(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLeadingArticle(s: string): string {
+  return s.replace(/^(the|a|an)\s+/i, '').trim();
+}
+
+function singularizeSimple(s: string): string {
+  if (s.endsWith('ies') && s.length > 4) return s.slice(0, -3) + 'y';
+  if (s.endsWith('es') && s.length > 4) return s.slice(0, -2);
+  if (s.endsWith('s') && !s.endsWith('ss') && s.length > 3) return s.slice(0, -1);
+  return s;
+}
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > 2) return 3;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
+function titleCase(str: string): string {
+  return str
+    .split(' ')
+    .map((w) => (w.length > 0 ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+}
+
+const TIER_PERCENT_RANGES: Record<Exclude<RarityTierId, 'missed'>, string> = {
+  plankton: '32%',
+  too_clever: '14%',
+  schooler: '4.2%',
+  rare: '0.9%',
+  deep_cut: '0.18%',
+  one_in_a_krillion: '0.02%',
+};
+
+const TIER_BANK_REASONS: Record<Exclude<RarityTierId, 'missed'>, string> = {
+  plankton: 'Right at the surface — one of the very first answers players type.',
+  too_clever: 'Classic Krillion trap! Feels clever, but thousands of divers guess it too.',
+  schooler: 'Solid mid-water pick that swims below the mainstream crowd.',
+  rare: 'Genuinely uncommon answer — strong plunge into deep water.',
+  deep_cut: 'Sharp, obscure knowledge. Very few divers reach this depth.',
+  one_in_a_krillion: 'Extraordinary deep-sea gem. Practically nobody else thought of this!',
+};
+
+function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult | null {
+  const prompt = findPromptById(promptId);
+  if (!prompt) return null;
+
+  const norm = normalizeAnswer(rawAnswer);
+  const noArticle = stripLeadingArticle(norm);
+  const singular = singularizeSimple(noArticle);
+
+  const candidates = Array.from(new Set([norm, noArticle, singular].filter(Boolean)));
+  const tierOrder: Exclude<RarityTierId, 'missed'>[] = [
+    'plankton',
+    'too_clever',
+    'schooler',
+    'rare',
+    'deep_cut',
+    'one_in_a_krillion',
+  ];
+
+  // Pass 1: exact normalized match
+  for (const tier of tierOrder) {
+    const list = prompt.knownAnswers[tier];
+    for (const entry of list) {
+      const eNorm = normalizeAnswer(entry);
+      const eNoArt = stripLeadingArticle(eNorm);
+      const eSing = singularizeSimple(eNoArt);
+      if (candidates.includes(eNorm) || candidates.includes(eNoArt) || candidates.includes(eSing)) {
+        const def = TIERS[tier];
+        return {
+          valid: true,
+          canonicalName: titleCase(entry),
+          tier,
+          points: def.points,
+          meters: def.meters,
+          estimatedPercent: TIER_PERCENT_RANGES[tier],
+          reason: TIER_BANK_REASONS[tier],
+          source: 'bank',
+        };
+      }
+    }
+  }
+
+  // Pass 2: 1-character typo tolerance for answers >= 5 chars
+  if (noArticle.length >= 5) {
+    for (const tier of tierOrder) {
+      const list = prompt.knownAnswers[tier];
+      for (const entry of list) {
+        const eNorm = stripLeadingArticle(normalizeAnswer(entry));
+        if (eNorm.length >= 5 && levenshtein(noArticle, eNorm) === 1) {
+          const def = TIERS[tier];
+          return {
+            valid: true,
+            canonicalName: titleCase(entry),
+            tier,
+            points: def.points,
+            meters: def.meters,
+            estimatedPercent: TIER_PERCENT_RANGES[tier],
+            reason: TIER_BANK_REASONS[tier],
+            source: 'bank',
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+const VALID_AI_TIERS = new Set<Exclude<RarityTierId, 'missed'>>([
+  'plankton',
+  'too_clever',
+  'schooler',
+  'rare',
+  'deep_cut',
+  'one_in_a_krillion',
+]);
+
+const JUDGE_MODEL = 'gemma-4-26b-a4b-it';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const SECONDARY_FALLBACK_MODEL = 'gemini-3-flash-preview';
+const FINAL_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+function extractJsonObject(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1);
+  }
+  return candidate;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+      (err as { code?: string }).code = 'ETIMEDOUT';
+      reject(err);
+    }, timeoutMs);
+
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function generateTextWithRetry(prompt: string): Promise<string> {
+  const attempts: { model: string; timeoutMs: number; useMinimalThinking: boolean }[] = [
+    { model: JUDGE_MODEL, timeoutMs: 4500, useMinimalThinking: false },
+    { model: FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
+    { model: SECONDARY_FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
+    { model: FINAL_FALLBACK_MODEL, timeoutMs: 4500, useMinimalThinking: true },
+  ];
+
+  let lastErr: unknown;
+  for (const step of attempts) {
+    try {
+      const request = ai.models.generateContent({
+        model: step.model,
+        contents: prompt,
+        config: {
+          temperature: 0.2,
+          maxOutputTokens: 240,
+          ...(step.useMinimalThinking
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+            : {}),
+        },
+      });
+      const response = await withTimeout(request, step.timeoutMs, step.model);
+      const text = response.text ?? '';
+      if (text.trim().length > 0) {
+        return text;
+      }
+      throw new Error(`Empty response from ${step.model}`);
+    } catch (err) {
+      lastErr = err;
+      const status = (err as { status?: number })?.status;
+      const code = (err as { code?: string })?.code;
+      const msg = err instanceof Error ? err.message : '';
+      const isAuthFatal =
+        status === 401 ||
+        status === 403 ||
+        msg.includes('API_KEY') ||
+        msg.includes('PERMISSION_DENIED');
+      if (isAuthFatal) {
+        throw err;
+      }
+      console.warn(
+        `[Krillion Judge] ${step.model} failed (${code ?? status ?? 'error'}): ${msg}. Failing over...`
+      );
+    }
+  }
+  throw lastErr;
+}
+
+async function judgeWithGemini(
+  promptText: string,
+  promptHint: string | undefined,
+  rawAnswer: string
+): Promise<JudgeResult> {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+
+  const fullPrompt = `You are the official judge for Krillion (krillion.io), a reverse-popularity daily trivia game.
+Players try to give the RAREST factually valid answer to an open-ended prompt.
+
+Rules:
+1. VALIDITY: Be fair and accurate. Forgive minor spelling typos, missing accents, or singular/plural differences if the intended real-world answer is unambiguous. Reject nonsense, made-up words, overly generic answers that dodge the prompt (e.g., "thing", "stuff"), or factually wrong items.
+2. RARITY TIERS (estimate how often everyday English-speaking trivia players would type this answer under a 25-second timer):
+   - "plankton" (10 pts): Top 10 most obvious everyday answers (>15% of players).
+   - "too_clever" (15 pts): Trap answers that feel clever yet many trivia fans immediately reach for (e.g. "platypus" for venomous animal, "Brave" for browser, "eyeball" for object with a lens).
+   - "schooler" (30 pts): Solid real knowledge below the mainstream pack (2%–8% of players).
+   - "rare" (60 pts): Genuinely uncommon, impressive answer (0.4%–2% of players).
+   - "deep_cut" (85 pts): Highly obscure, specialist or niche valid answer (0.05%–0.4% of players).
+   - "one_in_a_krillion" (100 pts): Ultra-obscure real-world gem almost nobody would recall in 25 seconds (<0.05% of players).
+3. Keep "reason" crisp, witty, and under 16 words.
+4. Provide "estimatedPercent" as a concise string like "0.03%", "0.8%", "12%", or "0%" if invalid.
+
+Prompt: "${promptText}"${promptHint ? ` (Clarification: ${promptHint})` : ''}
+Player's answer: "${rawAnswer.trim()}"
+
+Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
+{"valid": boolean, "canonicalName": string, "tier": "plankton"|"too_clever"|"schooler"|"rare"|"deep_cut"|"one_in_a_krillion", "estimatedPercent": string, "reason": string}`;
+
+  const rawText = await generateTextWithRetry(fullPrompt);
+  const text = extractJsonObject(rawText);
+  const parsed = JSON.parse(text) as {
+    valid: boolean;
+    canonicalName: string;
+    tier: string;
+    estimatedPercent: string;
+    reason: string;
+  };
+
+  if (!parsed.valid) {
+    return {
+      valid: false,
+      canonicalName: parsed.canonicalName || rawAnswer.trim(),
+      tier: 'missed',
+      points: 0,
+      meters: 0,
+      estimatedPercent: '0%',
+      reason: parsed.reason || "Doesn't quite fit the prompt — try another answer.",
+      source: 'ai',
+    };
+  }
+
+  const safeTier: Exclude<RarityTierId, 'missed'> = VALID_AI_TIERS.has(
+    parsed.tier as Exclude<RarityTierId, 'missed'>
+  )
+    ? (parsed.tier as Exclude<RarityTierId, 'missed'>)
+    : 'rare';
+  const def = TIERS[safeTier];
+
+  return {
+    valid: true,
+    canonicalName: parsed.canonicalName || titleCase(rawAnswer.trim()),
+    tier: safeTier,
+    points: def.points,
+    meters: def.meters,
+    estimatedPercent: parsed.estimatedPercent || TIER_PERCENT_RANGES[safeTier],
+    reason: parsed.reason || TIER_BANK_REASONS[safeTier],
+    source: 'ai',
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.post('/api/judge', async (req, res) => {
+    try {
+      const { promptId, promptText, promptHint, answer } = req.body as {
+        promptId?: string;
+        promptText?: string;
+        promptHint?: string;
+        answer?: string;
+      };
+
+      if (!promptText || typeof answer !== 'string') {
+        res.status(400).json({ error: 'Missing prompt or answer.' });
+        return;
+      }
+
+      const trimmed = answer.trim();
+      if (trimmed.length === 0) {
+        res.status(400).json({ error: 'Type an answer before diving.' });
+        return;
+      }
+      if (trimmed.length > 80) {
+        res.status(400).json({ error: 'Keep your answer short and specific.' });
+        return;
+      }
+
+      // 1. Check curated bank first for instant 0ms validation
+      if (promptId) {
+        const bankHit = lookupInCuratedBank(promptId, trimmed);
+        if (bankHit) {
+          res.json(bankHit);
+          return;
+        }
+      }
+
+      // 2. Check server cache so repeated edge-case answers get identical scores
+      const cacheKey = `${promptId ?? promptText}::${stripLeadingArticle(normalizeAnswer(trimmed))}`;
+      const cached = judgeCache.get(cacheKey);
+      if (cached) {
+        res.json({ ...cached, source: 'cache' });
+        return;
+      }
+
+      // 3. Evaluate via Gemini AI Judge
+      const aiResult = await judgeWithGemini(promptText, promptHint, trimmed);
+      judgeCache.set(cacheKey, aiResult);
+      res.json(aiResult);
+    } catch (err) {
+      console.error('[Krillion Judge Error]', err);
+      const status = (err as { status?: number })?.status;
+      const message =
+        err instanceof Error ? err.message : 'Unable to evaluate your answer right now.';
+      let userError = 'Judge connection hiccup — try submitting again!';
+      if (
+        status === 403 ||
+        message.includes('API_KEY') ||
+        message.includes('GEMINI_API_KEY') ||
+        message.includes('PERMISSION_DENIED')
+      ) {
+        userError = 'AI Judge unavailable: check your Gemini API key in Settings > Secrets.';
+      } else if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
+        userError = 'AI Judge rate limit reached — wait a moment and try again.';
+      } else if (status === 503 || message.includes('UNAVAILABLE')) {
+        userError = 'AI Judge is experiencing high demand — hit Dive to try again!';
+      } else if (status === 404 || message.includes('NOT_FOUND')) {
+        userError = `Model "${JUDGE_MODEL}" is not available on this API endpoint.`;
+      }
+      res.status(status && status >= 400 && status < 600 ? status : 502).json({
+        error: userError,
+      });
+    }
+  });
+
+  app.post('/api/endless-prompt', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+        return;
+      }
+      const { excludeTexts = [], recentPrompts = [] } = (req.body ?? {}) as {
+        excludeTexts?: string[];
+        recentPrompts?: string[];
+      };
+      const excluded = [...excludeTexts, ...recentPrompts];
+      const rawText = await generateTextWithRetry(
+        `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt (like "Name a spice", "Name a bridge", "Name a constellation", "Name a mammal that glides").
+Avoid these already-used prompts: ${excluded.slice(-20).join('; ')}.
+
+Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
+{"text": "Name a ...", "hint": "Short 3-6 word clarification", "samplePlankton": "Most obvious common answer", "sampleKrillion": "Ultra-rare valid answer"}`
+      );
+
+      const parsed = JSON.parse(extractJsonObject(rawText || '{}')) as {
+        text: string;
+        hint: string;
+        samplePlankton: string;
+        sampleKrillion: string;
+      };
+      res.json({
+        id: `ai-${Date.now()}`,
+        text: parsed.text,
+        category: 'culture_everyday',
+        hint: parsed.hint,
+        samplePlankton: parsed.samplePlankton,
+        sampleKrillion: parsed.sampleKrillion,
+        knownAnswers: {
+          plankton: [],
+          too_clever: [],
+          schooler: [],
+          rare: [],
+          deep_cut: [],
+          one_in_a_krillion: [],
+        },
+      });
+    } catch (err) {
+      console.error('[Endless Prompt Error]', err);
+      res.status(502).json({ error: 'Could not generate a new endless prompt.' });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Krillion server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
