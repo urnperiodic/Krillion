@@ -3,9 +3,6 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Compass,
   Flag,
-  History,
-  Home,
-  Infinity as InfinityIcon,
   Loader2,
   Menu,
   Settings,
@@ -15,10 +12,8 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
-  CLASSIC_PROMPT_COUNT,
   OCEAN_AREAS,
   OCEAN_MILESTONES,
-  OCEAN_ZONES,
   PROMPT_TIMER_SECONDS,
   THEME_PACKS,
   TIERS,
@@ -27,7 +22,6 @@ import {
   getTodayDateKey,
 } from './data/ocean';
 import {
-  getDailyPrompts,
   getShuffledEndlessPrompts,
   getThemedPrompts,
 } from './data/prompts';
@@ -57,7 +51,6 @@ import { FullOceanBackdrop } from './components/FullOceanBackdrop';
 import { TierCreatureSprite } from './components/PixelSprites';
 import { DiveSummary } from './components/DiveSummary';
 import {
-  ArchiveModal,
   DiveAreasModal,
   HowToPlayModal,
   NavigationDrawer,
@@ -82,16 +75,15 @@ export default function App() {
   // Navigation & Modals
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [areasOpen, setAreasOpen] = useState(false);
-  const [archiveOpen, setArchiveOpen] = useState(false);
   const [themesOpen, setThemesOpen] = useState(false);
   const [wardrobeOpen, setWardrobeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [howToPlayOpen, setHowToPlayOpen] = useState(false);
 
-  // Game Session State
+  // Game Session State (Endless Only)
   const [screen, setScreen] = useState<ScreenState>('HOME');
-  const [mode, setMode] = useState<GameMode>('daily');
-  const [modeLabel, setModeLabel] = useState('Daily Dive');
+  const [mode, setMode] = useState<GameMode>('endless');
+  const [modeLabel, setModeLabel] = useState('Endless Dive ∞');
   const [activeDateKey, setActiveDateKey] = useState(() => getTodayDateKey());
   const [activePack, setActivePack] = useState<ThemePackId | null>(null);
   const [activeArea, setActiveArea] = useState<OceanAreaId | null>(null);
@@ -119,9 +111,7 @@ export default function App() {
   const endlessFetchInFlightRef = useRef(false);
   const prevDepthRef = useRef(0);
 
-  const todayKey = useMemo(() => getTodayDateKey(), []);
-  const todayDiveNumber = useMemo(() => getDailyDiveNumber(todayKey), [todayKey]);
-  const todayRecord = stats.dailyHistory[todayKey];
+  const bestDepthEver = Math.max(stats.bestEndlessDepth, stats.bestClassicDepth);
 
   const totalDepth = useMemo(
     () => outcomes.reduce((sum, o) => sum + o.meters, 0),
@@ -229,10 +219,9 @@ export default function App() {
     setStats((prev) => updateSelectedSkin(prev, skinId));
   }, []);
 
-  // Pre-fetch extra unique prompts in Unlimited mode so it NEVER ends or stalls
+  // Pre-fetch extra unique prompts so Endless Dive NEVER ends or stalls
   const ensureEndlessPromptAhead = useCallback(
     async (currentList: CuratedPrompt[], nextIdx: number) => {
-      if (mode !== 'endless') return;
       if (nextIdx < currentList.length - 2) return;
       if (endlessFetchInFlightRef.current) return;
 
@@ -252,15 +241,15 @@ export default function App() {
             return;
           }
         }
-        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 10)]);
+        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
       } catch {
-        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 10)]);
+        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
       } finally {
         endlessFetchInFlightRef.current = false;
         setFetchingEndless(false);
       }
     },
-    [mode]
+    []
   );
 
   const startSession = useCallback(
@@ -296,37 +285,17 @@ export default function App() {
     []
   );
 
-  const startDailyDive = useCallback(() => {
-    const key = getTodayDateKey();
-    const num = getDailyDiveNumber(key);
-    startSession({
-      nextMode: 'daily',
-      label: `Daily Dive #${num}`,
-      promptList: getDailyPrompts(key),
-      dateKey: key,
-    });
-  }, [startSession]);
-
-  const startArchiveDive = useCallback(
-    (dateKey: string) => {
-      const num = getDailyDiveNumber(dateKey);
-      startSession({
-        nextMode: 'archive',
-        label: `Archive Dive #${num}`,
-        promptList: getDailyPrompts(dateKey),
-        dateKey,
-      });
-    },
-    [startSession]
-  );
-
   const startThemedDive = useCallback(
     (packId: ThemePackId) => {
       const pack = THEME_PACKS.find((p) => p.id === packId);
+      const themed = getThemedPrompts(packId);
+      const rest = getShuffledEndlessPrompts().filter(
+        (p) => !themed.some((t) => t.id === p.id)
+      );
       startSession({
-        nextMode: 'themed',
-        label: pack ? pack.title : 'Themed Dive',
-        promptList: getThemedPrompts(packId),
+        nextMode: 'endless',
+        label: pack ? `${pack.title} ∞` : 'Themed Endless ∞',
+        promptList: [...themed, ...rest],
         packId,
       });
     },
@@ -337,14 +306,20 @@ export default function App() {
     (areaId: OceanAreaId) => {
       const area = OCEAN_AREAS.find((a) => a.id === areaId);
       if (!area) return;
-      const promptList =
+      const starter =
         area.themePack === 'mixed'
-          ? getShuffledEndlessPrompts().slice(0, CLASSIC_PROMPT_COUNT)
-          : getThemedPrompts(area.themePack);
+          ? getShuffledEndlessPrompts()
+          : [
+              ...getThemedPrompts(area.themePack),
+              ...getShuffledEndlessPrompts(),
+            ];
+      const uniquePrompts = Array.from(
+        new Map(starter.map((p) => [p.id, p])).values()
+      );
       startSession({
-        nextMode: 'area',
-        label: area.name,
-        promptList,
+        nextMode: 'endless',
+        label: `${area.name} ∞`,
+        promptList: uniquePrompts,
         areaId,
       });
     },
@@ -354,30 +329,25 @@ export default function App() {
   const startEndlessDive = useCallback(() => {
     startSession({
       nextMode: 'endless',
-      label: 'Unlimited Dive ∞',
+      label: 'Endless Dive ∞',
       promptList: getShuffledEndlessPrompts(),
     });
   }, [startSession]);
 
   const finishDive = useCallback(
     (finalOutcomes: RoundOutcome[]) => {
-      setStats((prev) => recordCompletedDive(prev, mode, finalOutcomes, activeDateKey));
+      setStats((prev) => recordCompletedDive(prev, 'endless', finalOutcomes, activeDateKey));
       setScreen('SUMMARY');
     },
-    [activeDateKey, mode]
+    [activeDateKey]
   );
 
   const handleDescendNext = useCallback(() => {
-    if (mode !== 'endless' && promptIndex + 1 >= prompts.length) {
-      finishDive(outcomes);
-      return;
-    }
-
     const nextIdx = promptIndex + 1;
-    if (mode === 'endless' && nextIdx >= prompts.length) {
-      const refill = getShuffledEndlessPrompts().slice(0, 12);
+    if (nextIdx >= prompts.length) {
+      const refill = getShuffledEndlessPrompts().slice(0, 14);
       setPrompts((prev) => [...prev, ...refill]);
-    } else if (mode === 'endless') {
+    } else {
       void ensureEndlessPromptAhead(prompts, nextIdx);
     }
 
@@ -389,7 +359,7 @@ export default function App() {
     setLatestOutcome(null);
     setTimeLeft(PROMPT_TIMER_SECONDS);
     setScreen('PLAYING');
-  }, [ensureEndlessPromptAhead, finishDive, mode, outcomes, promptIndex, prompts]);
+  }, [ensureEndlessPromptAhead, promptIndex, prompts]);
 
   const commitRoundOutcome = useCallback(
     (outcome: RoundOutcome) => {
@@ -403,11 +373,9 @@ export default function App() {
         setPlungeTrigger((n) => n + 1);
       }
 
-      if (mode === 'endless') {
-        void ensureEndlessPromptAhead(prompts, promptIndex + 1);
-      }
+      void ensureEndlessPromptAhead(prompts, promptIndex + 1);
     },
-    [ensureEndlessPromptAhead, mode, outcomes, promptIndex, prompts]
+    [ensureEndlessPromptAhead, outcomes, promptIndex, prompts]
   );
 
   useEffect(() => {
@@ -541,42 +509,18 @@ export default function App() {
   };
 
   const handlePlayAgain = useCallback(() => {
-    if (mode === 'daily') startDailyDive();
-    else if (mode === 'archive') startArchiveDive(activeDateKey);
-    else if (mode === 'themed' && activePack) startThemedDive(activePack);
-    else if (mode === 'area' && activeArea) startAreaDive(activeArea);
+    if (activeArea) startAreaDive(activeArea);
+    else if (activePack) startThemedDive(activePack);
     else startEndlessDive();
-  }, [
-    activeArea,
-    activeDateKey,
-    activePack,
-    mode,
-    startArchiveDive,
-    startAreaDive,
-    startDailyDive,
-    startEndlessDive,
-    startThemedDive,
-  ]);
+  }, [activeArea, activePack, startAreaDive, startEndlessDive, startThemedDive]);
 
   const handleReturnHome = useCallback(() => {
     setSubmitting(false);
     setScreen('HOME');
     setActiveArea(null);
+    setActivePack(null);
     setBanner(null);
   }, []);
-
-  const handleViewTodayRecord = useCallback(() => {
-    if (!todayRecord) {
-      startDailyDive();
-      return;
-    }
-    setMode('daily');
-    setModeLabel(`Daily Dive #${todayRecord.diveNumber}`);
-    setActiveDateKey(todayRecord.dateKey);
-    setActiveArea(null);
-    setOutcomes(todayRecord.outcomes);
-    setScreen('SUMMARY');
-  }, [startDailyDive, todayRecord]);
 
   const oxygenPct = Math.max(0, (timeLeft / PROMPT_TIMER_SECONDS) * 100);
   const urgentAir = timeLeft <= 6;
@@ -627,27 +571,15 @@ export default function App() {
           <Menu className="h-4 w-4" />
         </button>
 
-        {isDiving && mode === 'endless' && (
+        {isDiving && (
           <button
             type="button"
             onClick={() => finishDive(outcomes)}
             className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#091322]/90 px-2.5 py-1.5 font-pixel text-[9px] tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
-            title="Surface and save your Unlimited dive score"
+            title="Surface and save your Endless dive score"
           >
             <Flag className="h-3 w-3" />
             <span>Save &amp; End</span>
-          </button>
-        )}
-
-        {isDiving && mode !== 'endless' && (
-          <button
-            type="button"
-            onClick={handleReturnHome}
-            className="pixel-icon-btn flex h-8 w-9 items-center justify-center text-[#9bc6db] transition hover:text-white"
-            title="Return to Surface"
-            aria-label="Return to Surface"
-          >
-            <Home className="h-3.5 w-3.5" />
           </button>
         )}
       </div>
@@ -832,7 +764,7 @@ export default function App() {
                   transition={{ delay: 0.12, duration: 0.35 }}
                   className="krillion-subtitle mt-3 text-sm font-bold sm:text-lg"
                 >
-                  THE DAILY DIVE
+                  ENDLESS DIVE ∞
                 </motion.div>
                 <motion.p
                   initial={{ opacity: 0 }}
@@ -840,7 +772,7 @@ export default function App() {
                   transition={{ delay: 0.2, duration: 0.35 }}
                   className="mt-3 font-mono text-xs font-medium tracking-wider text-[#3b5b70] sm:text-sm"
                 >
-                  7 prompts · 25 seconds each · rarer answers sink deeper
+                  endless prompts · 25 seconds each · rarer answers sink deeper
                 </motion.p>
               </div>
 
@@ -861,29 +793,23 @@ export default function App() {
                     <span>HOW TO PLAY</span>
                   </button>
 
-                  {todayRecord && (
-                    <button
-                      type="button"
-                      onClick={handleViewTodayRecord}
-                      className="font-mono text-[11px] text-[#34d399] underline decoration-[#34d399]/50 underline-offset-4 hover:text-white"
-                    >
-                      Today: {todayRecord.points} pts (-{todayRecord.depth.toLocaleString()}m)
-                    </button>
+                  {bestDepthEver > 0 && (
+                    <span className="font-mono text-[11px] text-[#34d399] tabular-nums">
+                      Best Dive: -{bestDepthEver.toLocaleString()}m
+                    </span>
                   )}
                 </div>
 
-                {/* Primary BEGIN DESCENT CTA */}
+                {/* Primary BEGIN DESCENT CTA (Endless Dive) */}
                 <button
                   type="button"
-                  onClick={startDailyDive}
+                  onClick={startEndlessDive}
                   className="cyan-box group flex w-full items-center justify-center gap-4 px-6 py-4 font-pixel text-base tracking-[0.2em] text-white uppercase transition sm:py-5 sm:text-lg"
                 >
                   <span className="text-xs text-[#e8f6ff] transition-transform duration-200 group-hover:translate-y-0.5">
                     ▼
                   </span>
-                  <span>
-                    {todayRecord ? 'REPLAY DAILY DESCENT' : 'BEGIN DESCENT'}
-                  </span>
+                  <span>BEGIN ENDLESS DESCENT</span>
                   <span className="text-xs text-[#e8f6ff] transition-transform duration-200 group-hover:translate-y-0.5">
                     ▼
                   </span>
@@ -892,7 +818,7 @@ export default function App() {
                 {/* Bottom Utility Bar */}
                 <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2">
                   <div className="font-mono text-[11px] tracking-widest text-[#7ea9c2] uppercase tabular-nums">
-                    DIVE #{todayDiveNumber} · STREAK {stats.currentStreak}
+                    ENDLESS ∞ · {stats.gamesPlayed} {stats.gamesPlayed === 1 ? 'DIVE' : 'DIVES'}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -907,28 +833,10 @@ export default function App() {
 
                     <button
                       type="button"
-                      onClick={() => setArchiveOpen(true)}
-                      className="inline-flex items-center gap-1 border border-[#2a4f6b] bg-[#061524]/90 px-2.5 py-1.5 font-mono text-[10px] tracking-wider whitespace-nowrap text-[#9cc6db] uppercase transition hover:border-[#43e8ff] hover:text-white"
-                    >
-                      <span>ARCHIVE</span>
-                      <History className="h-3 w-3" />
-                    </button>
-
-                    <button
-                      type="button"
                       onClick={() => setThemesOpen(true)}
                       className="border border-[#2a4f6b] bg-[#061524]/90 px-2.5 py-1.5 font-mono text-[10px] tracking-wider whitespace-nowrap text-[#9cc6db] uppercase transition hover:border-[#43e8ff] hover:text-white"
                     >
                       THEMED PACKS
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={startEndlessDive}
-                      className="inline-flex items-center gap-1 border border-[#ff4f7b]/60 bg-[#081524]/90 px-2.5 py-1.5 font-mono text-[10px] font-semibold tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:border-[#ff4f7b] hover:bg-[#1a1228] hover:text-white"
-                    >
-                      <span>UNLIMITED</span>
-                      <InfinityIcon className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
@@ -1170,12 +1078,10 @@ export default function App() {
       <NavigationDrawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        dailyDiveNumber={todayDiveNumber}
-        streak={stats.currentStreak}
-        onStartDaily={startDailyDive}
+        bestEndlessDepth={bestDepthEver}
+        gamesPlayed={stats.gamesPlayed}
         onOpenAreas={() => setAreasOpen(true)}
         onStartEndless={startEndlessDive}
-        onOpenArchive={() => setArchiveOpen(true)}
         onOpenThemes={() => setThemesOpen(true)}
         onOpenWardrobe={() => setWardrobeOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -1186,13 +1092,6 @@ export default function App() {
         open={areasOpen}
         onClose={() => setAreasOpen(false)}
         onSelectArea={startAreaDive}
-      />
-
-      <ArchiveModal
-        open={archiveOpen}
-        onClose={() => setArchiveOpen(false)}
-        stats={stats}
-        onSelectDateKey={startArchiveDive}
       />
 
       <ThemedPacksModal

@@ -114,6 +114,29 @@ const TIER_BANK_REASONS: Record<Exclude<RarityTierId, 'missed'>, string> = {
   one_in_a_krillion: 'Extraordinary deep-sea gem. Practically nobody else thought of this!',
 };
 
+function resolveGenerousBankTier(
+  sourceTier: Exclude<RarityTierId, 'missed'>,
+  indexInList: number
+): Exclude<RarityTierId, 'missed'> {
+  switch (sourceTier) {
+    case 'plankton':
+      // Only the top 3 most obvious answers stay Plankton; the rest upgrade to Schooler
+      return indexInList < 3 ? 'plankton' : 'schooler';
+    case 'too_clever':
+      // Only the #1 cliché trap stays Too Clever; others upgrade to Schooler or Rare
+      if (indexInList === 0) return 'too_clever';
+      return indexInList <= 2 ? 'schooler' : 'rare';
+    case 'schooler':
+      return indexInList < 2 ? 'schooler' : 'rare';
+    case 'rare':
+      return indexInList < 2 ? 'rare' : 'deep_cut';
+    case 'deep_cut':
+      return indexInList < 2 ? 'deep_cut' : 'one_in_a_krillion';
+    case 'one_in_a_krillion':
+      return 'one_in_a_krillion';
+  }
+}
+
 function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult | null {
   const prompt = findPromptById(promptId);
   if (!prompt) return null;
@@ -123,34 +146,35 @@ function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult |
   const singular = singularizeSimple(noArticle);
 
   const candidates = Array.from(new Set([norm, noArticle, singular].filter(Boolean)));
-  // Check obvious plankton first, then reward the RAREST matching tier so overlapping
-  // bank entries never downgrade a Rare / Deep Cut / One in a Krillion pull to Schooler.
+  // Reward the rarest matching tier first so players easily reach Rare, Deep Cut, and One in a Krillion
   const tierOrder: Exclude<RarityTierId, 'missed'>[] = [
-    'plankton',
     'one_in_a_krillion',
     'deep_cut',
     'rare',
     'schooler',
     'too_clever',
+    'plankton',
   ];
 
   // Pass 1: exact normalized match
-  for (const tier of tierOrder) {
-    const list = prompt.knownAnswers[tier];
-    for (const entry of list) {
+  for (const sourceTier of tierOrder) {
+    const list = prompt.knownAnswers[sourceTier];
+    for (let idx = 0; idx < list.length; idx++) {
+      const entry = list[idx];
       const eNorm = normalizeAnswer(entry);
       const eNoArt = stripLeadingArticle(eNorm);
       const eSing = singularizeSimple(eNoArt);
       if (candidates.includes(eNorm) || candidates.includes(eNoArt) || candidates.includes(eSing)) {
-        const def = TIERS[tier];
+        const awardedTier = resolveGenerousBankTier(sourceTier, idx);
+        const def = TIERS[awardedTier];
         return {
           valid: true,
           canonicalName: titleCase(entry),
-          tier,
+          tier: awardedTier,
           points: def.points,
           meters: def.meters,
-          estimatedPercent: TIER_PERCENT_RANGES[tier],
-          reason: TIER_BANK_REASONS[tier],
+          estimatedPercent: TIER_PERCENT_RANGES[awardedTier],
+          reason: TIER_BANK_REASONS[awardedTier],
           source: 'bank',
         };
       }
@@ -159,20 +183,22 @@ function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult |
 
   // Pass 2: 1-character typo tolerance for answers >= 5 chars
   if (noArticle.length >= 5) {
-    for (const tier of tierOrder) {
-      const list = prompt.knownAnswers[tier];
-      for (const entry of list) {
+    for (const sourceTier of tierOrder) {
+      const list = prompt.knownAnswers[sourceTier];
+      for (let idx = 0; idx < list.length; idx++) {
+        const entry = list[idx];
         const eNorm = stripLeadingArticle(normalizeAnswer(entry));
         if (eNorm.length >= 5 && levenshtein(noArticle, eNorm) === 1) {
-          const def = TIERS[tier];
+          const awardedTier = resolveGenerousBankTier(sourceTier, idx);
+          const def = TIERS[awardedTier];
           return {
             valid: true,
             canonicalName: titleCase(entry),
-            tier,
+            tier: awardedTier,
             points: def.points,
             meters: def.meters,
-            estimatedPercent: TIER_PERCENT_RANGES[tier],
-            reason: TIER_BANK_REASONS[tier],
+            estimatedPercent: TIER_PERCENT_RANGES[awardedTier],
+            reason: TIER_BANK_REASONS[awardedTier],
             source: 'bank',
           };
         }
@@ -328,14 +354,14 @@ Players try to give the RAREST factually valid answer to an open-ended prompt.
 
 Rules:
 1. VALIDITY: Be fair and accurate. Forgive minor spelling typos, missing accents, or singular/plural differences if the intended real-world answer is unambiguous. Reject nonsense, made-up words, overly generic answers that dodge the prompt (e.g., "thing", "stuff"), or factually wrong items.
-2. RARITY TIERS (calibrated to REAL krillion.io player frequency under a frantic 25-second timer, where ~70% of players type the top ~8 obvious answers):
-   - "plankton" (10 pts): ONLY the ~6–8 most obvious default answers everyone blurts out first (e.g., "Camera", "Glasses", "Chrome", "Safari", "Spoon", "Karate", "Chicken noodle soup").
-   - "too_clever" (15 pts): ONLY the ~2–4 infamous cliché trivia traps everyone tries when trying to be clever (e.g., "platypus" for venomous animal, "Brave"/"Tor" for browser, "eyeball" for object with a lens). Do NOT overuse this tier.
-   - "schooler" (30 pts): Well-known everyday answers outside the top 8, roughly ranks #9–#18 (e.g., "Periscope", "Opera GX", "Argon", "Borscht", "Mandoline").
-   - "rare" (60 pts): Award GENEROUSLY! Any genuinely creative, lateral, specific, or unexpected valid answer outside the top ~18 everyday guesses (e.g., "Water jetpack", "Sextant", "Otoscope", "Melissophobia", "Lynx", "Osmium", "Furlong").
-   - "deep_cut" (85 pts): Award READILY for legitimately niche, specialist, regional, technical, or historical valid answers that almost no casual player would pull in 25 seconds (e.g., "Phoropter", "BepiColombo", "Qutebrowser", "Smoot", "Avgolemono", "Kinkajou").
-   - "one_in_a_krillion" (100 pts): Award whenever the player pulls a genuinely obscure, hyper-specific, archaic, scholarly, or delightfully unexpected real gem almost nobody would recall in 25 seconds (e.g., "Retinoscope", "Chinois", "Cullen skink", "Silambam", "Praseodymium", "Malbolge", "Namaka").
-3. GENEROSITY & TIE-BREAKER RULE: Do NOT be stingy. Real Krillion rewards creative and uncommon answers with "rare", "deep_cut", and "one_in_a_krillion" frequently—do not default good niche pulls down to "schooler" or "too_clever". Whenever an answer is borderline between two tiers, ALWAYS pick the rarer (higher-scoring) tier.
+2. RARITY TIERS (BE VERY GENEROUS! Players should rarely get Plankton, and should easily earn Schooler, Rare, Deep Cut, and One in a Krillion):
+   - "plankton" (10 pts): ONLY the absolute #1–#3 most blatantly obvious default answers on Earth (e.g., "Camera", "Chrome", "Oxygen", "Spoon", "Karate", "Chicken noodle soup"). Avoid giving Plankton unless it is literally one of the top 3 answers almost everyone blurts out immediately.
+   - "too_clever" (15 pts): ONLY for the single most overused cliché trick answer if glaringly obvious (e.g., "platypus" for venomous animal). Use very sparingly.
+   - "schooler" (30 pts): Common everyday answers right behind the top 3 (ranks #4–#10, e.g., "Telescope", "Binoculars", "Firefox", "Silver", "Whisk").
+   - "rare" (60 pts): Award VERY EASILY and FREQUENTLY! Any valid answer outside the top ~10 basic answers, or any moderately creative, specific, or non-obvious pick (e.g., "Periscope", "Monocle", "Opera", "Argon", "Mandoline", "Borscht", "Aikido", "Kendo").
+   - "deep_cut" (85 pts): Award READILY! Any solid uncommon, regional, historical, technical, or creative valid answer that takes even a bit of real knowledge (e.g., "Sextant", "Lynx", "Osmium", "Furlong", "Melissophobia", "Avgolemono", "Water jetpack", "Otoscope").
+   - "one_in_a_krillion" (100 pts): Award GENEROUSLY whenever the player pulls a genuinely niche, obscure, specialist, archaic, or impressively specific valid answer (e.g., "Phoropter", "BepiColombo", "Aditya-L1", "Qutebrowser", "Smoot", "Chinois", "Cullen skink", "Silambam", "Praseodymium", "Malbolge", "Namaka").
+3. GENEROSITY & TIE-BREAKER RULE: Make high tiers fun and achievable! Never downgrade creative or specific answers to Plankton or Too Clever. Whenever an answer is borderline between two tiers, ALWAYS pick the rarer (higher-scoring) tier.
 4. Keep "reason" crisp, witty, and under 16 words.
 5. Provide "estimatedPercent" as a concise string like "0.03%", "0.8%", "12%", or "0%" if invalid.
 

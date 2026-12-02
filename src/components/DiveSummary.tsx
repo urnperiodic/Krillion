@@ -43,48 +43,48 @@ interface BearingRow {
 const BEARING_ROWS: BearingRow[] = [
   {
     min: 0,
-    max: 150,
-    rangeLabel: '0–150',
+    max: 70,
+    rangeLabel: '0–70',
     tier: 'plankton',
     label: 'Plankton. Plenty of ocean left down there.',
     color: '#94b8cc',
   },
   {
-    min: 151,
-    max: 250,
-    rangeLabel: '151–250',
+    min: 71,
+    max: 140,
+    rangeLabel: '71–140',
     tier: 'schooler',
     label: 'Schooler. Swimming with the school.',
     color: '#38e8ff',
   },
   {
-    min: 251,
-    max: 350,
-    rangeLabel: '251–350',
+    min: 141,
+    max: 220,
+    rangeLabel: '141–220',
     tier: 'rare',
     label: 'Rare. Below the thermocline. Nice.',
     color: '#ff4b5c',
   },
   {
-    min: 351,
-    max: 449,
-    rangeLabel: '351–449',
+    min: 221,
+    max: 300,
+    rangeLabel: '221–300',
     tier: 'deep_cut',
     label: 'Deep cut. Seriously deep dive.',
     color: '#a78bfa',
   },
   {
-    min: 450,
-    max: 574,
-    rangeLabel: '450–574',
+    min: 301,
+    max: 399,
+    rangeLabel: '301–399',
     tier: 'deep_cut',
     label: 'Abyssal. Crushing pressure down here.',
     color: '#c084fc',
   },
   {
-    min: 575,
+    min: 400,
     max: 999999,
-    rangeLabel: '575–700+',
+    rangeLabel: '400+',
     tier: 'one_in_a_krillion',
     label: 'One in a Krillion. Sovereign of the trench.',
     color: '#ff4f7b',
@@ -122,13 +122,10 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
   const zone = getOceanZone(totalDepth);
   const areaObj = activeArea ? OCEAN_AREAS.find((a) => a.id === activeArea) : null;
 
-  // Bell curve scale: 0..700 for 7-prompt dives, or dynamically extended for Unlimited
-  const maxCurveScore =
-    mode === 'endless'
-      ? Math.max(CLASSIC_MAX_SCORE, Math.ceil((totalPoints + 150) / 100) * 100)
-      : CLASSIC_MAX_SCORE;
-  const curveMean = mode === 'endless' ? maxCurveScore * 0.42 : 285;
-  const curveStd = mode === 'endless' ? maxCurveScore * 0.16 : 92;
+  // Bell curve scale dynamically expands for Endless runs with a generous benchmark
+  const maxCurveScore = Math.max(500, Math.ceil((totalPoints + 120) / 100) * 100);
+  const curveMean = Math.min(200, maxCurveScore * 0.34);
+  const curveStd = Math.max(75, maxCurveScore * 0.14);
 
   const percentile = useMemo(() => {
     if (totalPoints <= 0) return 1;
@@ -170,13 +167,8 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
 
   const handleCopyShare = async () => {
     const emojiRow = outcomes.map((o) => TIERS[o.tier].emoji).join('');
-    const header =
-      mode === 'daily' || mode === 'archive'
-        ? `KRILLION #${diveNumber} — ${totalPoints} pts (-${totalDepth.toLocaleString()}m)`
-        : mode === 'endless'
-          ? `KRILLION UNLIMITED ∞ — ${totalPoints} pts (-${totalDepth.toLocaleString()}m · ${outcomes.length} prompts)`
-          : `KRILLION ${modeLabel.toUpperCase()} — ${totalPoints} pts (-${totalDepth.toLocaleString()}m)`;
-
+    const label = areaObj ? areaObj.name.toUpperCase() : modeLabel.toUpperCase();
+    const header = `KRILLION ${label} — ${totalPoints} pts (-${totalDepth.toLocaleString()}m · ${outcomes.length} prompts)`;
     const shareText = `${header}\n${emojiRow}\nBetter than ${percentile}% of divers · ${zone.name}`;
 
     try {
@@ -191,12 +183,9 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
   const inspectedOutcome =
     selectedIdx !== null && outcomes[selectedIdx] ? outcomes[selectedIdx] : null;
 
-  const headerTitle =
-    mode === 'daily' || mode === 'archive'
-      ? `DIVE #${diveNumber} COMPLETE`
-      : mode === 'endless'
-        ? `UNLIMITED DIVE · ${outcomes.length} PROMPTS`
-        : `${(areaObj ? areaObj.name : modeLabel).toUpperCase()} COMPLETE`;
+  const headerTitle = areaObj
+    ? `${areaObj.name.toUpperCase()} · ${outcomes.length} PROMPTS`
+    : `${modeLabel.toUpperCase()} · ${outcomes.length} PROMPTS`;
 
   return (
     <motion.div
@@ -306,7 +295,7 @@ export const DiveSummary: React.FC<DiveSummaryProps> = ({
           </svg>
 
           <div className="mt-1 font-mono text-[11px] font-semibold tracking-[0.16em] text-[#43e8ff] uppercase tabular-nums">
-            BETTER THAN {percentile}% OF TODAY&apos;S PLAYERS
+            BETTER THAN {percentile}% OF DIVERS
           </div>
         </div>
 

@@ -101,12 +101,10 @@ const ModalShell: React.FC<ModalShellProps> = ({
 interface NavigationDrawerProps {
   open: boolean;
   onClose: () => void;
-  dailyDiveNumber: number;
-  streak: number;
-  onStartDaily: () => void;
+  bestEndlessDepth: number;
+  gamesPlayed: number;
   onOpenAreas: () => void;
   onStartEndless: () => void;
-  onOpenArchive: () => void;
   onOpenThemes: () => void;
   onOpenWardrobe: () => void;
   onOpenSettings: () => void;
@@ -116,12 +114,10 @@ interface NavigationDrawerProps {
 export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
   open,
   onClose,
-  dailyDiveNumber,
-  streak,
-  onStartDaily,
+  bestEndlessDepth,
+  gamesPlayed,
   onOpenAreas,
   onStartEndless,
-  onOpenArchive,
   onOpenThemes,
   onOpenWardrobe,
   onOpenSettings,
@@ -160,7 +156,7 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
                   KRILLION
                 </div>
                 <div className="mt-1 text-[11px] text-[#7bb2cb] tabular-nums">
-                  DIVE #{dailyDiveNumber} · STREAK {streak}
+                  ENDLESS ∞ · BEST -{bestEndlessDepth.toLocaleString()}m ({gamesPlayed} DIVES)
                 </div>
               </div>
               <button
@@ -176,11 +172,11 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
             <nav className="flex-1 space-y-1.5 overflow-y-auto p-3">
               <button
                 type="button"
-                onClick={() => navAction(onStartDaily)}
+                onClick={() => navAction(onStartEndless)}
                 className="flex w-full items-center gap-3 border border-[#43e8ff]/60 bg-[#0b253d] px-3.5 py-2.5 text-left text-xs font-semibold tracking-wider text-white uppercase transition hover:border-[#43e8ff] hover:bg-[#113657]"
               >
-                <Play className="h-4 w-4 text-[#43e8ff]" />
-                <span>Daily Dive #{dailyDiveNumber}</span>
+                <InfinityIcon className="h-4 w-4 text-[#43e8ff]" />
+                <span>Endless Dive ∞</span>
               </button>
 
               <button
@@ -192,25 +188,7 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
                 <span>Ocean Dive Areas</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => navAction(onStartEndless)}
-                className="flex w-full items-center gap-3 border border-[#43e8ff]/30 bg-[#081b2d] px-3.5 py-2.5 text-left text-xs font-semibold tracking-wider text-[#d9f3ff] uppercase transition hover:border-[#43e8ff] hover:bg-[#0d2a44]"
-              >
-                <InfinityIcon className="h-4 w-4 text-[#ff4f7b]" />
-                <span>Unlimited Dive</span>
-              </button>
-
               <div className="my-2 border-t border-[#43e8ff]/20" />
-
-              <button
-                type="button"
-                onClick={() => navAction(onOpenArchive)}
-                className="flex w-full items-center gap-3 border border-transparent px-3.5 py-2 text-left text-xs tracking-wider text-[#9bc4d8] uppercase transition hover:border-[#43e8ff]/35 hover:bg-[#091e31] hover:text-white"
-              >
-                <History className="h-4 w-4 text-[#43e8ff]" />
-                <span>Past Dives Archive</span>
-              </button>
 
               <button
                 type="button"
@@ -650,27 +628,25 @@ export const SettingsLogbookModal: React.FC<SettingsLogbookModalProps> = ({
           </div>
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
-              <div className="text-[10px] text-[#7ca9c2] uppercase">Streak</div>
-              <div className="mt-1 font-pixel text-lg text-white tabular-nums">
-                {stats.currentStreak}
-              </div>
-              <div className="text-[10px] text-[#6694ad] tabular-nums">
-                Best {stats.bestStreak}
-              </div>
-            </div>
-            <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
-              <div className="text-[10px] text-[#7ca9c2] uppercase">Best Classic</div>
-              <div className="mt-1 font-pixel text-lg text-[#43e8ff] tabular-nums">
-                {stats.bestClassicDepth.toLocaleString()}m
-              </div>
-              <div className="text-[10px] text-[#6694ad]">Max 7,000m</div>
-            </div>
-            <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
-              <div className="text-[10px] text-[#7ca9c2] uppercase">Best Endless</div>
+              <div className="text-[10px] text-[#7ca9c2] uppercase">Best Depth</div>
               <div className="mt-1 font-pixel text-lg text-[#ff7b9c] tabular-nums">
-                {stats.bestEndlessDepth.toLocaleString()}m
+                {Math.max(stats.bestEndlessDepth, stats.bestClassicDepth).toLocaleString()}m
               </div>
               <div className="text-[10px] text-[#6694ad]">No ceiling</div>
+            </div>
+            <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
+              <div className="text-[10px] text-[#7ca9c2] uppercase">Total Depth</div>
+              <div className="mt-1 font-pixel text-lg text-[#43e8ff] tabular-nums">
+                {stats.totalMetersDived.toLocaleString()}m
+              </div>
+              <div className="text-[10px] text-[#6694ad]">All-time sink</div>
+            </div>
+            <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
+              <div className="text-[10px] text-[#7ca9c2] uppercase">Dives</div>
+              <div className="mt-1 font-pixel text-lg text-white tabular-nums">
+                {stats.gamesPlayed}
+              </div>
+              <div className="text-[10px] text-[#6694ad]">Saved runs</div>
             </div>
             <div className="border border-[#43e8ff]/30 bg-[#081b2d] p-3">
               <div className="text-[10px] text-[#7ca9c2] uppercase">Avg Dive</div>
@@ -678,7 +654,7 @@ export const SettingsLogbookModal: React.FC<SettingsLogbookModalProps> = ({
                 {avgDepth.toLocaleString()}m
               </div>
               <div className="text-[10px] text-[#6694ad] tabular-nums">
-                {stats.gamesPlayed} dives
+                Per run
               </div>
             </div>
           </div>
@@ -812,9 +788,9 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({
           </p>
         </div>
         <div className="border border-[#43e8ff]/35 bg-[#081b2d] p-3">
-          <div className="font-pixel text-[11px] text-[#43e8ff] uppercase">3. Reach the Trench</div>
+          <div className="font-pixel text-[11px] text-[#43e8ff] uppercase">3. Endless Descent</div>
           <p className="mt-1">
-            Daily Dive is 7 prompts (7,000m max). Unlimited ∞ runs forever until you decide to surface!
+            Dive endlessly with no turn limit! Keep sinking through deeper ocean zones and hit Save &amp; End whenever you want your debrief.
           </p>
         </div>
       </div>
