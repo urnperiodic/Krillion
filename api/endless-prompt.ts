@@ -1,10 +1,42 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { getRandomFallbackPrompt } from '../src/data/prompts';
 
 const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
 const BACKUP_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-3.1-flash-lite',
+] as const;
+
+const VERCEL_TOPIC_SEEDS = [
+  'kitchen tools and cookware',
+  'weird deep-sea creatures',
+  'ancient empires or civilizations',
+  'musical notation or instruments',
+  'textiles, fabrics, and weaves',
+  'architectural elements of buildings',
+  'weather and atmospheric phenomena',
+  'world street foods and pastries',
+  'board games or card games',
+  'gemstones, rocks, and ores',
+  'scientific measuring instruments',
+  'famous bridges, towers, or canals',
+  'traditional dances around the world',
+  'mythological monsters or weapons',
+  'types of knots, ropes, or sails',
+  'medicinal or poisonous plants',
+  'island nations and archipelagos',
+  'historic inventions before 1900',
+  'hats, shoes, and traditional garments',
+  'cheese, bread, or fermented foods',
+  'constellations, nebulae, or stars',
+  'nocturnal or burrowing animals',
+  'world currencies and historical coins',
+  'spices, herbs, and culinary sauces',
+  'types of ships, boats, or aircraft',
+  'phobias, illusions, or cognitive biases',
+  'world festivals and holidays',
+  'types of pasta, noodles, or dumplings',
 ] as const;
 
 function getApiKey(): string | undefined {
@@ -126,15 +158,8 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 export async function POST(request: Request): Promise<Response> {
+  let excluded: string[] = [];
   try {
-    const apiKey = getApiKey();
-    if (!apiKey) {
-      return jsonResponse(
-        { error: 'GEMINI_API_KEY is not configured in Vercel Environment Variables.' },
-        503
-      );
-    }
-
     let body: unknown = {};
     try {
       body = await request.json();
@@ -157,13 +182,22 @@ export async function POST(request: Request): Promise<Response> {
             .filter(Boolean)
         : [];
 
-    const excluded = [...sanitizeList(excludeTexts), ...sanitizeList(recentPrompts)];
+    excluded = [...sanitizeList(excludeTexts), ...sanitizeList(recentPrompts)];
+
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      return jsonResponse(getRandomFallbackPrompt(excluded), 200);
+    }
+
+    const seedA = VERCEL_TOPIC_SEEDS[Math.floor(Math.random() * VERCEL_TOPIC_SEEDS.length)];
+    const seedB = VERCEL_TOPIC_SEEDS[Math.floor(Math.random() * VERCEL_TOPIC_SEEDS.length)];
     const ai = new GoogleGenAI({ apiKey });
 
     const rawText = await generateTextWithRace(
       ai,
-      `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt (like "Name a spice", "Name a bridge", "Name a constellation", "Name a mammal that glides").
-Avoid these already-used prompts: ${excluded.slice(-20).join('; ')}.
+      `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt where players try to name the RAREST valid real-world answer.
+Draw loose inspiration from EITHER "${seedA}" OR "${seedB}" (ensure 25+ valid answers from obvious to obscure).
+Avoid these already-used prompts: ${excluded.slice(-24).join('; ')}.
 
 Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
 {"text": "Name a ...", "hint": "Short 3-6 word clarification", "samplePlankton": "Most obvious common answer", "sampleKrillion": "Ultra-rare valid answer"}`
@@ -176,8 +210,8 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
       sampleKrillion?: string;
     };
 
-    if (!parsed.text || typeof parsed.text !== 'string') {
-      return jsonResponse({ error: 'Could not generate a new endless prompt.' }, 502);
+    if (!parsed.text || typeof parsed.text !== 'string' || parsed.text.trim().length < 8) {
+      return jsonResponse(getRandomFallbackPrompt(excluded), 200);
     }
 
     return jsonResponse(
@@ -203,7 +237,7 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
     );
   } catch (err) {
     console.error('[Krillion Vercel Endless Prompt Error]', err);
-    return jsonResponse({ error: 'Could not generate a new endless prompt.' }, 502);
+    return jsonResponse(getRandomFallbackPrompt(excluded), 200);
   }
 }
 

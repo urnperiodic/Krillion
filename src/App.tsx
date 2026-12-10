@@ -8,6 +8,7 @@ import {
   Settings,
   Shirt,
   Sparkles,
+  Swords,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -50,6 +51,7 @@ import { soundEngine } from './utils/sound';
 import { FullOceanBackdrop } from './components/FullOceanBackdrop';
 import { TierCreatureSprite } from './components/PixelSprites';
 import { DiveSummary } from './components/DiveSummary';
+import { VersusArena } from './components/VersusArena';
 import {
   DiveAreasModal,
   HowToPlayModal,
@@ -59,7 +61,20 @@ import {
   WardrobeModal,
 } from './components/Overlays';
 
-type ScreenState = 'HOME' | 'PLAYING' | 'RESULT_PAUSE' | 'SUMMARY';
+type ScreenState = 'HOME' | 'PLAYING' | 'RESULT_PAUSE' | 'SUMMARY' | 'VERSUS';
+
+function getInitialRoomCodeFromUrl(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('room');
+    if (code) {
+      return code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    }
+  } catch {
+    // ignore URL errors
+  }
+  return '';
+}
 
 interface MilestoneBanner {
   id: number;
@@ -80,8 +95,13 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [howToPlayOpen, setHowToPlayOpen] = useState(false);
 
-  // Game Session State (Endless Only)
-  const [screen, setScreen] = useState<ScreenState>('HOME');
+  // Game Session State (Endless Only + 1v1 Versus)
+  const [initialRoomCode, setInitialRoomCode] = useState<string>(() =>
+    getInitialRoomCodeFromUrl()
+  );
+  const [screen, setScreen] = useState<ScreenState>(() =>
+    getInitialRoomCodeFromUrl() ? 'VERSUS' : 'HOME'
+  );
   const [mode, setMode] = useState<GameMode>('endless');
   const [modeLabel, setModeLabel] = useState('Endless Dive ∞');
   const [activeDateKey, setActiveDateKey] = useState(() => getTodayDateKey());
@@ -101,11 +121,13 @@ export default function App() {
   const [latestOutcome, setLatestOutcome] = useState<RoundOutcome | null>(null);
   const [fetchingEndless, setFetchingEndless] = useState(false);
 
-  // Animation FX State
+  // Animation FX State & 1v1 Ocean Sync
   const [plungeTrigger, setPlungeTrigger] = useState(0);
   const [banner, setBanner] = useState<MilestoneBanner | null>(null);
   const [displayedDepth, setDisplayedDepth] = useState(0);
   const [displayedScore, setDisplayedScore] = useState(0);
+  const [versusDepth, setVersusDepth] = useState(0);
+  const [versusTier, setVersusTier] = useState<RarityTierId | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const endlessFetchInFlightRef = useRef(false);
@@ -451,6 +473,8 @@ export default function App() {
           promptId: currentPrompt.id,
           promptText: currentPrompt.text,
           promptHint: currentPrompt.hint,
+          samplePlankton: currentPrompt.samplePlankton,
+          sampleKrillion: currentPrompt.sampleKrillion,
           answer: trimmed,
         }),
       });
@@ -520,11 +544,45 @@ export default function App() {
     setActiveArea(null);
     setActivePack(null);
     setBanner(null);
+    setVersusDepth(0);
+    setVersusTier(null);
+    setInitialRoomCode('');
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('room')) {
+        url.searchParams.delete('room');
+        window.history.replaceState({}, '', url.pathname + url.search);
+      }
+    } catch {
+      // ignore history errors
+    }
   }, []);
+
+  const handleOpenVersus = useCallback(() => {
+    setSubmitting(false);
+    setActiveArea(null);
+    setActivePack(null);
+    setBanner(null);
+    setVersusDepth(0);
+    setVersusTier(null);
+    setScreen('VERSUS');
+  }, []);
+
+  const handleVersusDepthChange = useCallback(
+    (depth: number, tier: RarityTierId | null, plunge: boolean) => {
+      setVersusDepth(depth);
+      setVersusTier(tier);
+      if (plunge) {
+        setPlungeTrigger((n) => n + 1);
+      }
+    },
+    []
+  );
 
   const oxygenPct = Math.max(0, (timeLeft / PROMPT_TIMER_SECONDS) * 100);
   const urgentAir = timeLeft <= 6;
   const isDiving = screen === 'PLAYING' || screen === 'RESULT_PAUSE';
+  const isVersus = screen === 'VERSUS';
 
   // Helper to get square color matching Screenshots 1 & 2
   const getSquareColor = (tier: RarityTierId) => {
@@ -536,13 +594,13 @@ export default function App() {
     <div className="relative min-h-dvh w-full overflow-x-hidden text-[#e8f6ff] select-none">
       {/* Full-viewport 60fps retro ocean & sky canvas */}
       <FullOceanBackdrop
-        depth={totalDepth}
+        depth={isVersus ? versusDepth : totalDepth}
         surfaceMode={screen === 'HOME'}
         summaryMode={screen === 'SUMMARY'}
         selectedBuddy={stats.selectedBuddy}
         selectedSkin={stats.selectedSkin}
         activeArea={activeArea}
-        lastTier={latestOutcome?.tier ?? null}
+        lastTier={isVersus ? versusTier : (latestOutcome?.tier ?? null)}
         plungeTrigger={plungeTrigger}
         reducedMotion={settings.reducedMotion}
       />
@@ -555,39 +613,41 @@ export default function App() {
         />
       )}
 
-      {/* Top-Left Menu Button (matches all 4 screenshots!) */}
-      <div
-        className={`fixed left-3 z-30 flex flex-col items-start gap-2 ${
-          isDiving ? 'top-14 sm:top-20' : 'top-3'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => setDrawerOpen(true)}
-          className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
-          aria-label="Open menu"
-          title="Menu"
+      {/* Top-Left Menu Button (hidden during 1v1 Versus so it never overlaps the split HUD) */}
+      {!isVersus && (
+        <div
+          className={`fixed left-3 z-30 flex flex-col items-start gap-2 ${
+            isDiving ? 'top-14 sm:top-20' : 'top-3'
+          }`}
         >
-          <Menu className="h-4 w-4" />
-        </button>
-
-        {isDiving && (
           <button
             type="button"
-            onClick={() => finishDive(outcomes)}
-            className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#091322]/90 px-2.5 py-1.5 font-pixel text-[9px] tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
-            title="Surface and save your Endless dive score"
+            onClick={() => setDrawerOpen(true)}
+            className="pixel-icon-btn flex h-9 w-9 items-center justify-center text-[#e8f6ff] transition"
+            aria-label="Open menu"
+            title="Menu"
           >
-            <Flag className="h-3 w-3" />
-            <span>Save &amp; End</span>
+            <Menu className="h-4 w-4" />
           </button>
-        )}
-      </div>
 
-      {/* Top-Right Controls: 3-button stack on HOME/SUMMARY, single Sound button during DIVE (exact Screenshots 1, 2 & 4!) */}
+          {isDiving && (
+            <button
+              type="button"
+              onClick={() => finishDive(outcomes)}
+              className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#091322]/90 px-2.5 py-1.5 font-pixel text-[9px] tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
+              title="Surface and save your Endless dive score"
+            >
+              <Flag className="h-3 w-3" />
+              <span>Save &amp; End</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Top-Right Controls */}
       <div
         className={`fixed right-3 z-30 flex flex-col gap-1.5 ${
-          isDiving ? 'top-14 sm:top-20' : 'top-3'
+          isDiving || isVersus ? 'top-16 sm:top-20' : 'top-3'
         }`}
       >
         <button
@@ -604,7 +664,7 @@ export default function App() {
           )}
         </button>
 
-        {!isDiving && (
+        {!isDiving && !isVersus && (
           <>
             <button
               type="button"
@@ -822,6 +882,15 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleOpenVersus}
+                      className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#240b1a]/95 px-2.5 py-1.5 font-mono text-[10px] font-bold tracking-wider whitespace-nowrap text-[#ff9bb4] uppercase shadow-[0_0_12px_rgba(255,79,123,0.28)] transition hover:bg-[#ff4f7b] hover:text-white"
+                    >
+                      <Swords className="h-3 w-3" />
+                      <span>1v1 DUEL</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => setAreasOpen(true)}
@@ -1071,6 +1140,25 @@ export default function App() {
               />
             </motion.section>
           )}
+          {/* ==================== 1v1 VERSUS ARENA (SOCKET.IO) ==================== */}
+          {screen === 'VERSUS' && (
+            <motion.section
+              key="versus-screen"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="w-full"
+            >
+              <VersusArena
+                selectedBuddy={stats.selectedBuddy}
+                selectedSkin={stats.selectedSkin}
+                colorblindSymbols={settings.colorblindSymbols}
+                initialRoomCode={initialRoomCode}
+                onExit={handleReturnHome}
+                onDepthChange={handleVersusDepthChange}
+              />
+            </motion.section>
+          )}
         </AnimatePresence>
       </main>
 
@@ -1082,6 +1170,7 @@ export default function App() {
         gamesPlayed={stats.gamesPlayed}
         onOpenAreas={() => setAreasOpen(true)}
         onStartEndless={startEndlessDive}
+        onOpenVersus={handleOpenVersus}
         onOpenThemes={() => setThemesOpen(true)}
         onOpenWardrobe={() => setWardrobeOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}

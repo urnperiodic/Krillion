@@ -1,12 +1,27 @@
 import 'dotenv/config';
+import http from 'http';
+import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { findPromptById } from './src/data/prompts.ts';
+import { findPromptById, getRandomFallbackPrompt } from './src/data/prompts.ts';
 import { TIERS } from './src/data/ocean.ts';
-import type { JudgeResult, RarityTierId } from './src/types/game.ts';
+import type {
+  DiveBuddyId,
+  JudgeResult,
+  KrillSkinId,
+  RarityTierId,
+  VersusFormat,
+  VersusPhase,
+  VersusPlayerPublic,
+  VersusPromptPayload,
+  VersusRoomState,
+  VersusRoundPlayerResult,
+  VersusRoundRecord,
+} from './src/types/game.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,7 +69,10 @@ function normalizeAnswer(raw: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/['’`]/g, '')
-    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/[-_/]/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\bmt\b/g, 'mount')
+    .replace(/\bst\b/g, 'saint')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -99,10 +117,10 @@ function titleCase(str: string): string {
 const TIER_PERCENT_RANGES: Record<Exclude<RarityTierId, 'missed'>, string> = {
   plankton: '32%',
   too_clever: '14%',
-  schooler: '4.2%',
-  rare: '0.9%',
-  deep_cut: '0.18%',
-  one_in_a_krillion: '0.02%',
+  schooler: '4.5%',
+  rare: '1.1%',
+  deep_cut: '0.22%',
+  one_in_a_krillion: '0.03%',
 };
 
 const TIER_BANK_REASONS: Record<Exclude<RarityTierId, 'missed'>, string> = {
@@ -120,18 +138,18 @@ function resolveGenerousBankTier(
 ): Exclude<RarityTierId, 'missed'> {
   switch (sourceTier) {
     case 'plankton':
-      // Only the top 3 most obvious answers stay Plankton; the rest upgrade to Schooler
+      // Only the top 3 most blatantly obvious defaults stay Plankton; the rest upgrade to Schooler
       return indexInList < 3 ? 'plankton' : 'schooler';
     case 'too_clever':
-      // Only the #1 cliché trap stays Too Clever; others upgrade to Schooler or Rare
-      if (indexInList === 0) return 'too_clever';
-      return indexInList <= 2 ? 'schooler' : 'rare';
+      // Only the top 2 cliché traps stay Too Clever; others upgrade to Schooler or Rare
+      if (indexInList < 2) return 'too_clever';
+      return indexInList <= 3 ? 'schooler' : 'rare';
     case 'schooler':
-      return indexInList < 2 ? 'schooler' : 'rare';
+      return indexInList < 3 ? 'schooler' : 'rare';
     case 'rare':
-      return indexInList < 2 ? 'rare' : 'deep_cut';
+      return indexInList < 3 ? 'rare' : 'deep_cut';
     case 'deep_cut':
-      return indexInList < 2 ? 'deep_cut' : 'one_in_a_krillion';
+      return indexInList < 3 ? 'deep_cut' : 'one_in_a_krillion';
     case 'one_in_a_krillion':
       return 'one_in_a_krillion';
   }
@@ -146,7 +164,7 @@ function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult |
   const singular = singularizeSimple(noArticle);
 
   const candidates = Array.from(new Set([norm, noArticle, singular].filter(Boolean)));
-  // Reward the rarest matching tier first so players easily reach Rare, Deep Cut, and One in a Krillion
+  // Reward the rarest matching tier first so players get full credit for deep cuts
   const tierOrder: Exclude<RarityTierId, 'missed'>[] = [
     'one_in_a_krillion',
     'deep_cut',
@@ -181,14 +199,15 @@ function lookupInCuratedBank(promptId: string, rawAnswer: string): JudgeResult |
     }
   }
 
-  // Pass 2: 1-character typo tolerance for answers >= 5 chars
+  // Pass 2: 1-char typo tolerance (>= 5 chars) or 2-char typo tolerance for long specialist words (>= 11 chars)
   if (noArticle.length >= 5) {
+    const maxDist = noArticle.length >= 11 ? 2 : 1;
     for (const sourceTier of tierOrder) {
       const list = prompt.knownAnswers[sourceTier];
       for (let idx = 0; idx < list.length; idx++) {
         const entry = list[idx];
         const eNorm = stripLeadingArticle(normalizeAnswer(entry));
-        if (eNorm.length >= 5 && levenshtein(noArticle, eNorm) === 1) {
+        if (eNorm.length >= 5 && levenshtein(noArticle, eNorm) <= maxDist) {
           const awardedTier = resolveGenerousBankTier(sourceTier, idx);
           const def = TIERS[awardedTier];
           return {
@@ -220,9 +239,9 @@ const VALID_AI_TIERS = new Set<Exclude<RarityTierId, 'missed'>>([
 
 const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
 const BACKUP_MODELS = [
+  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite',
 ] as const;
 const JUDGE_MODEL = PRIMARY_RACE_MODELS.join(' + ');
 
@@ -276,19 +295,33 @@ async function callModelForJson(
   model: string,
   prompt: string,
   timeoutMs: number,
-  useMinimalThinking: boolean
+  isGeminiBackup: boolean,
+  temperature = 0.1
 ): Promise<{ model: string; text: string; ms: number }> {
   const started = Date.now();
+  const isGemini4 = model.startsWith('gemini-4-');
+
+  const config: Record<string, unknown> = isGemini4
+    ? {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      }
+    : isGeminiBackup
+      ? {
+          temperature,
+          maxOutputTokens: 360,
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        }
+      : {
+          temperature,
+          maxOutputTokens: 360,
+        };
+
   const request = ai.models.generateContent({
     model,
     contents: prompt,
-    config: {
-      temperature: 0.2,
-      maxOutputTokens: 240,
-      ...(useMinimalThinking
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-        : {}),
-    },
+    config,
   });
   const response = await withTimeout(request, timeoutMs, model);
   const raw = response.text ?? '';
@@ -298,14 +331,16 @@ async function callModelForJson(
   return { model, text: extracted, ms: Date.now() - started };
 }
 
-async function generateTextWithRetry(prompt: string): Promise<string> {
+async function generateTextWithRetry(prompt: string, temperature = 0.1): Promise<string> {
   const ai = getAiClient();
   // Stage 1: Race Gemma 4 26B and Gemma 4 31B concurrently — fastest valid JSON wins!
   try {
     const winner = await Promise.any(
-      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 5000, false))
+      PRIMARY_RACE_MODELS.map((model) =>
+        callModelForJson(ai, model, prompt, 5500, false, temperature)
+      )
     );
-    console.log(`[Krillion Judge] Race winner: ${winner.model} (${winner.ms}ms)`);
+    console.log(`[Krillion AI] Race winner: ${winner.model} (${winner.ms}ms)`);
     return winner.text;
   } catch (aggErr) {
     const errors =
@@ -315,18 +350,18 @@ async function generateTextWithRetry(prompt: string): Promise<string> {
       throw fatalAuth;
     }
     console.warn(
-      `[Krillion Judge] Primary Gemma race failed (${errors
+      `[Krillion AI] Primary Gemma race failed (${errors
         .map((e) => (e instanceof Error ? e.message : String(e)))
         .join(' | ')}). Failing over to backup models...`
     );
   }
 
-  // Stage 2: Fast sequential fallback through Gemini 3.5 Flash-Lite -> Gemini 3 Flash -> Gemini 3.1 Flash-Lite
+  // Stage 2: Fast sequential fallback through Gemini 4 Hydrogen -> Gemini 3.5 Flash-Lite -> Gemini 3 Flash
   let lastErr: unknown;
   for (const model of BACKUP_MODELS) {
     try {
-      const result = await callModelForJson(ai, model, prompt, 4500, true);
-      console.log(`[Krillion Judge] Backup winner: ${result.model} (${result.ms}ms)`);
+      const result = await callModelForJson(ai, model, prompt, 5000, true, temperature);
+      console.log(`[Krillion AI] Backup winner: ${result.model} (${result.ms}ms)`);
       return result.text;
     } catch (err) {
       lastErr = err;
@@ -334,50 +369,351 @@ async function generateTextWithRetry(prompt: string): Promise<string> {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Krillion Judge] Backup ${model} failed: ${msg}`);
+      console.warn(`[Krillion AI] Backup ${model} failed: ${msg}`);
     }
   }
   throw lastErr;
 }
 
+const PROMPT_TOPIC_SEEDS = [
+  'kitchen tools and cookware',
+  'weird deep-sea creatures',
+  'ancient empires or civilizations',
+  'musical notation or instruments',
+  'textiles, fabrics, and weaves',
+  'architectural elements of buildings',
+  'weather and atmospheric phenomena',
+  'world street foods and pastries',
+  'board games or card games',
+  'gemstones, rocks, and ores',
+  'scientific measuring instruments',
+  'famous bridges, towers, or canals',
+  'traditional dances around the world',
+  'mythological monsters or weapons',
+  'types of knots, ropes, or sails',
+  'medicinal or poisonous plants',
+  'island nations and archipelagos',
+  'historic inventions before 1900',
+  'hats, shoes, and traditional garments',
+  'cheese, bread, or fermented foods',
+  'constellations, nebulae, or stars',
+  'programming languages or file formats',
+  'nocturnal or burrowing animals',
+  'world currencies and historical coins',
+  'sports equipment or Olympic events',
+  'spices, herbs, and culinary sauces',
+  'classic literature genres or poetic forms',
+  'types of clouds, glaciers, or landforms',
+  'carpentry, blacksmithing, or hand tools',
+  'martial arts and combat sports',
+  'birds of prey or flightless birds',
+  'world festivals and holidays',
+  'types of ships, boats, or aircraft',
+  'phobias, illusions, or cognitive biases',
+  'chemical elements or metal alloys',
+  'coffee, tea, or traditional beverages',
+  'ancient writing systems and scripts',
+  'insects, beetles, or arachnids',
+  'paintings, art movements, or pigments',
+  'mountain ranges, deserts, or rivers',
+  'medical specialties or parts of the skeleton',
+  'video game genres or retro consoles',
+  'trees, fruits, or exotic vegetables',
+  'dogs, cats, or horse breeds',
+  'parts of a bicycle, car, or clock',
+  'volcanoes, caves, or waterfalls',
+  'types of pasta, noodles, or dumplings',
+  'spacecraft, telescopes, or satellites',
+] as const;
+
+function pickRandomSeeds(count: number): string[] {
+  const chosen: string[] = [];
+  const used = new Set<number>();
+  while (chosen.length < count && used.size < PROMPT_TOPIC_SEEDS.length) {
+    const idx = crypto.randomInt(0, PROMPT_TOPIC_SEEDS.length);
+    if (!used.has(idx)) {
+      used.add(idx);
+      chosen.push(PROMPT_TOPIC_SEEDS[idx]);
+    }
+  }
+  return chosen;
+}
+
+function curatedToVersusPrompt(p: ReturnType<typeof getRandomFallbackPrompt>): VersusPromptPayload {
+  return {
+    id: p.id,
+    text: p.text,
+    hint: p.hint,
+    samplePlankton: p.samplePlankton,
+    sampleKrillion: p.sampleKrillion,
+    source: 'bank',
+  };
+}
+
+/**
+ * Generates a fresh reverse-trivia prompt using the AI model race (Gemma 4 -> Gemini backups),
+ * seeded with randomized topic inspirations so prompts stay surprising and varied.
+ * Automatically falls back to a random unused prompt from our 100-prompt bank on any error.
+ */
+async function generateMatchPromptWithFallback(
+  excludeTexts: string[] = []
+): Promise<VersusPromptPayload> {
+  if (!getApiKey()) {
+    return curatedToVersusPrompt(getRandomFallbackPrompt(excludeTexts));
+  }
+
+  try {
+    const [seedA, seedB] = pickRandomSeeds(2);
+    const nonce = crypto.randomBytes(3).toString('hex');
+    const excludedSet = new Set(excludeTexts.map((t) => t.trim().toLowerCase()));
+    const avoidSnippet =
+      excludeTexts.length > 0
+        ? `Do NOT repeat or closely paraphrase any of these: ${excludeTexts.slice(-24).join('; ')}.`
+        : '';
+
+    const rawText = await generateTextWithRetry(
+      `Generate ONE super fun, crisp, open-ended Krillion reverse-trivia prompt where players try to name the RAREST valid real-world answer (like "Name a spice", "Name a type of knot", "Name a nocturnal animal", "Name a bridge").
+Draw loose creative inspiration from EITHER "${seedA}" OR "${seedB}" (pick whichever makes the sharpest, most fun prompt with at least 25+ valid real-world answers ranging from obvious to obscure).
+Randomization seed: ${nonce}.
+${avoidSnippet}
+
+Rules:
+- Start "text" with "Name a " or "Name an " (4 to 9 words max, crystal clear, objective facts only — no subjective opinions).
+- "hint": short 3 to 7 word clarification.
+- "samplePlankton": most obvious answer.
+- "sampleKrillion": genuinely rare, valid answer.
+
+Respond with ONLY a raw JSON object (no markdown, no extra text):
+{"text": "Name a ...", "hint": "...", "samplePlankton": "...", "sampleKrillion": "..."}`,
+      0.92
+    );
+
+    const parsed = JSON.parse(extractJsonObject(rawText || '{}')) as {
+      text?: unknown;
+      hint?: unknown;
+      samplePlankton?: unknown;
+      sampleKrillion?: unknown;
+    };
+
+    const text = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+    const hint =
+      typeof parsed.hint === 'string' && parsed.hint.trim().length > 0
+        ? parsed.hint.trim().slice(0, 120)
+        : 'Real-world, specific answer';
+    const samplePlankton =
+      typeof parsed.samplePlankton === 'string' && parsed.samplePlankton.trim().length > 0
+        ? parsed.samplePlankton.trim().slice(0, 60)
+        : 'Common pick';
+    const sampleKrillion =
+      typeof parsed.sampleKrillion === 'string' && parsed.sampleKrillion.trim().length > 0
+        ? parsed.sampleKrillion.trim().slice(0, 60)
+        : 'Rare gem';
+
+    if (
+      text.length >= 8 &&
+      text.length <= 110 &&
+      !excludedSet.has(text.toLowerCase())
+    ) {
+      return {
+        id: `ai-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        text,
+        hint,
+        samplePlankton,
+        sampleKrillion,
+        source: 'ai',
+      };
+    }
+
+    console.warn('[Krillion Prompt] AI returned unusable or duplicate prompt, falling back to bank.');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[Krillion Prompt] AI prompt generation failed (${msg}), falling back to curated bank.`);
+  }
+
+  return curatedToVersusPrompt(getRandomFallbackPrompt(excludeTexts));
+}
+
+interface JudgeAnchors {
+  promptId?: string;
+  samplePlankton?: string;
+  sampleKrillion?: string;
+}
+
+function buildAnchorSnippet(anchors?: JudgeAnchors): string {
+  const curated = anchors?.promptId ? findPromptById(anchors.promptId) : undefined;
+  if (curated) {
+    const k = curated.knownAnswers;
+    return [
+      `CALIBRATION ANCHORS FOR THIS EXACT PROMPT (use this scale strictly!):`,
+      `- Plankton (~20-45% pick rate, top 3): ${k.plankton.slice(0, 4).join(', ')}`,
+      `- Too Clever (overused "trying to be clever" trap): ${k.too_clever.slice(0, 3).join(', ')}`,
+      `- Schooler (~4-15% pick rate, common #4-#12): ${k.schooler.slice(0, 4).join(', ')}`,
+      `- Rare (~0.7-4% pick rate, uncommon): ${k.rare.slice(0, 4).join(', ')}`,
+      `- Deep Cut (~0.12-0.7% pick rate, niche/specialist): ${k.deep_cut.slice(0, 4).join(', ')}`,
+      `- One in a Krillion (<0.12% pick rate, ultra-obscure gem): ${k.one_in_a_krillion.slice(0, 4).join(', ')}`,
+    ].join('\n');
+  }
+
+  if (anchors?.samplePlankton || anchors?.sampleKrillion) {
+    return [
+      `CALIBRATION ANCHORS FOR THIS PROMPT:`,
+      anchors.samplePlankton ? `- Typical Plankton (most obvious #1 pick): ${anchors.samplePlankton}` : '',
+      anchors.sampleKrillion ? `- Typical One in a Krillion (ultra-rare gem): ${anchors.sampleKrillion}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  return '';
+}
+
+type ValidTierId = Exclude<RarityTierId, 'missed'>;
+
+const TIER_RANK_VALUE: Record<ValidTierId, number> = {
+  plankton: 0,
+  too_clever: 1,
+  schooler: 2,
+  rare: 3,
+  deep_cut: 4,
+  one_in_a_krillion: 5,
+};
+
+const BUCKET_TO_TIER: Record<string, ValidTierId> = {
+  top3: 'plankton',
+  cliche_trap: 'too_clever',
+  rank4_12: 'schooler',
+  rank13_40: 'rare',
+  rank41_120: 'deep_cut',
+  rank120_plus: 'one_in_a_krillion',
+};
+
+function sharePctToTier(pct: number): ValidTierId {
+  if (pct >= 16) return 'plankton';
+  if (pct >= 4.0) return 'schooler';
+  if (pct >= 0.7) return 'rare';
+  if (pct >= 0.12) return 'deep_cut';
+  return 'one_in_a_krillion';
+}
+
+function formatSharePercent(pct: number, tier: ValidTierId): string {
+  if (!Number.isFinite(pct) || pct <= 0) return TIER_PERCENT_RANGES[tier];
+  const clamped = Math.max(0.01, Math.min(85, pct));
+  if (clamped < 0.1) return `${clamped.toFixed(2)}%`;
+  if (clamped < 2) return `${clamped.toFixed(1)}%`;
+  return `${Math.round(clamped)}%`;
+}
+
+/**
+ * Reconciles the AI's declared tier, rank bucket, and numeric pick-rate percentage
+ * so rankings are quantitatively consistent, accurate, and generously calibrated.
+ */
+function reconcileRankedTier(parsed: {
+  tier?: unknown;
+  estimatedRankBucket?: unknown;
+  estimatedSharePct?: unknown;
+  estimatedPercent?: unknown;
+}): { tier: ValidTierId; estimatedPercent: string } {
+  const rawTier =
+    typeof parsed.tier === 'string' && VALID_AI_TIERS.has(parsed.tier as ValidTierId)
+      ? (parsed.tier as ValidTierId)
+      : null;
+
+  const bucketTier =
+    typeof parsed.estimatedRankBucket === 'string'
+      ? BUCKET_TO_TIER[parsed.estimatedRankBucket] ?? null
+      : null;
+
+  let pctNum = typeof parsed.estimatedSharePct === 'number' ? parsed.estimatedSharePct : NaN;
+  if (!Number.isFinite(pctNum) && typeof parsed.estimatedPercent === 'string') {
+    const match = parsed.estimatedPercent.match(/([0-9]+(?:\.[0-9]+)?)/);
+    if (match) pctNum = parseFloat(match[1]);
+  }
+
+  // Respect explicit "too_clever" ONLY if both tier & bucket agree it's a true cliché trap
+  if (rawTier === 'too_clever' && bucketTier === 'too_clever') {
+    return {
+      tier: 'too_clever',
+      estimatedPercent: formatSharePercent(Number.isFinite(pctNum) ? pctNum : 12, 'too_clever'),
+    };
+  }
+
+  const pctTier = Number.isFinite(pctNum) && pctNum > 0 ? sharePctToTier(pctNum) : null;
+  const signals = [rawTier, bucketTier, pctTier].filter((t): t is ValidTierId => t !== null);
+
+  if (signals.length === 0) {
+    return { tier: 'rare', estimatedPercent: TIER_PERCENT_RANGES.rare };
+  }
+
+  // Prevent lone false "too_clever" from punishing a genuinely good answer
+  const nonTrapSignals = signals.filter((s) => s !== 'too_clever');
+  const effective = nonTrapSignals.length > 0 ? nonTrapSignals : signals;
+
+  // Sort by rarity rank; pick median/generous upper-middle so a single noisy field cannot mis-rank
+  effective.sort((a, b) => TIER_RANK_VALUE[a] - TIER_RANK_VALUE[b]);
+  const chosen = effective[Math.floor(effective.length / 2)];
+
+  // Ensure displayed % aligns with the final reconciled tier
+  let alignedPct = pctNum;
+  if (!Number.isFinite(alignedPct) || sharePctToTier(alignedPct) !== chosen) {
+    return { tier: chosen, estimatedPercent: TIER_PERCENT_RANGES[chosen] };
+  }
+
+  return {
+    tier: chosen,
+    estimatedPercent: formatSharePercent(alignedPct, chosen),
+  };
+}
+
 async function judgeWithGemini(
   promptText: string,
   promptHint: string | undefined,
-  rawAnswer: string
+  rawAnswer: string,
+  anchors?: JudgeAnchors
 ): Promise<JudgeResult> {
   if (!getApiKey()) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const fullPrompt = `You are the official judge for Krillion (krillion.io), a reverse-popularity daily trivia game.
-Players try to give the RAREST factually valid answer to an open-ended prompt.
+  const anchorBlock = buildAnchorSnippet(anchors);
 
-Rules:
-1. VALIDITY: Be fair and accurate. Forgive minor spelling typos, missing accents, or singular/plural differences if the intended real-world answer is unambiguous. Reject nonsense, made-up words, overly generic answers that dodge the prompt (e.g., "thing", "stuff"), or factually wrong items.
-2. RARITY TIERS (BE VERY GENEROUS! Players should rarely get Plankton, and should easily earn Schooler, Rare, Deep Cut, and One in a Krillion):
-   - "plankton" (10 pts): ONLY the absolute #1–#3 most blatantly obvious default answers on Earth (e.g., "Camera", "Chrome", "Oxygen", "Spoon", "Karate", "Chicken noodle soup"). Avoid giving Plankton unless it is literally one of the top 3 answers almost everyone blurts out immediately.
-   - "too_clever" (15 pts): ONLY for the single most overused cliché trick answer if glaringly obvious (e.g., "platypus" for venomous animal). Use very sparingly.
-   - "schooler" (30 pts): Common everyday answers right behind the top 3 (ranks #4–#10, e.g., "Telescope", "Binoculars", "Firefox", "Silver", "Whisk").
-   - "rare" (60 pts): Award VERY EASILY and FREQUENTLY! Any valid answer outside the top ~10 basic answers, or any moderately creative, specific, or non-obvious pick (e.g., "Periscope", "Monocle", "Opera", "Argon", "Mandoline", "Borscht", "Aikido", "Kendo").
-   - "deep_cut" (85 pts): Award READILY! Any solid uncommon, regional, historical, technical, or creative valid answer that takes even a bit of real knowledge (e.g., "Sextant", "Lynx", "Osmium", "Furlong", "Melissophobia", "Avgolemono", "Water jetpack", "Otoscope").
-   - "one_in_a_krillion" (100 pts): Award GENEROUSLY whenever the player pulls a genuinely niche, obscure, specialist, archaic, or impressively specific valid answer (e.g., "Phoropter", "BepiColombo", "Aditya-L1", "Qutebrowser", "Smoot", "Chinois", "Cullen skink", "Silambam", "Praseodymium", "Malbolge", "Namaka").
-3. GENEROSITY & TIE-BREAKER RULE: Make high tiers fun and achievable! Never downgrade creative or specific answers to Plankton or Too Clever. Whenever an answer is borderline between two tiers, ALWAYS pick the rarer (higher-scoring) tier.
-4. Keep "reason" crisp, witty, and under 16 words.
-5. Provide "estimatedPercent" as a concise string like "0.03%", "0.8%", "12%", or "0%" if invalid.
+  const fullPrompt = `You are the official calibration judge for Krillion (krillion.io), a reverse-popularity trivia game.
+Players have 25 seconds to name the RAREST factually valid real-world answer to an open-ended prompt.
+
+STEP 1 — STRICT FACTUAL VALIDITY:
+- Check if the player's answer genuinely and factually satisfies EVERY constraint of the prompt.
+- Examples of INVALID: "Strawberry" for "a fruit that grows on a tree" (grows on low plants, not trees), "Brazil" for "a landlocked country", "Whale" for "a fish", vague evasions ("a big one", "stuff", "thing"), made-up/fictional items unless the prompt asks for fiction/mythology.
+- Forgive minor spelling typos, missing accents, capitalization, or singular/plural differences when the real-world answer is unambiguous. Always normalize "canonicalName" cleanly.
+
+STEP 2 — HUMAN RECALL POPULARITY ESTIMATION:
+Imagine 1,000 English-speaking trivia players answering this exact prompt under a 25-second timer.
+Estimate what percentage of them would type THIS specific answer, and assign its rank bucket + tier:
+- "top3" / "plankton" (10 pts, >=16%): ONLY the #1–#3 absolute first words most humans blurt out immediately (e.g., Apple, Camera, Chrome, Oxygen, France, Dog, Piano, Femur).
+- "cliche_trap" / "too_clever" (15 pts, ~10–18%): ONLY a famously overused internet "trying-to-be-clever" trap that tons of trivia gamers jump to (e.g., Platypus for venomous animal, Tomato for fruit, Liechtenstein/Vatican City for European country, Narwhal, Axolotl, Stapes). Use SPARINGLY — never punish genuine obscure picks!
+- "rank4_12" / "schooler" (30 pts, 4%–15.9%): Familiar everyday picks right behind the top 3 (e.g., Telescope, Firefox, Silver, Whisk, Peach, Portugal, Harp).
+- "rank13_40" / "rare" (60 pts, 0.7%–3.9%): Solid uncommon, specific, regional, or creative answers outside the top dozen (e.g., Periscope, Opera, Argon, Mandoline, Rambutan, Croatia, Oboe, Borscht).
+- "rank41_120" / "deep_cut" (85 pts, 0.12%–0.69%): Sharp, niche, historical, technical, or international knowledge that very few people recall in 25 seconds (e.g., Sextant, Osmium, Furlong, Cherimoya, Moldova, Hurdy-gurdy, Yurchenko, Otoscope).
+- "rank120_plus" / "one_in_a_krillion" (100 pts, <0.12%): Extraordinary specialist, archaic, regional, or deep-tail gems practically nobody else would think of under pressure (e.g., Phoropter, Salak, Koror, Stax, Shakudo, Plan 9, Tkemali, Mohinga, Skijoring, Al-Jazari, Scorzonera).
+
+TIE-BREAKER: Be accurate to real human trivia recall, and whenever an answer is genuinely borderline between two adjacent tiers, favor the rarer (higher-scoring) tier!
+
+${anchorBlock}
 
 Prompt: "${promptText}"${promptHint ? ` (Clarification: ${promptHint})` : ''}
 Player's answer: "${rawAnswer.trim()}"
 
 Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
-{"valid": boolean, "canonicalName": string, "tier": "plankton"|"too_clever"|"schooler"|"rare"|"deep_cut"|"one_in_a_krillion", "estimatedPercent": string, "reason": string}`;
+{"valid": boolean, "canonicalName": string, "estimatedRankBucket": "top3"|"cliche_trap"|"rank4_12"|"rank13_40"|"rank41_120"|"rank120_plus", "estimatedSharePct": number, "tier": "plankton"|"too_clever"|"schooler"|"rare"|"deep_cut"|"one_in_a_krillion", "reason": string}
+Keep "reason" crisp, witty, specific to the answer, and under 16 words.`;
 
-  const rawText = await generateTextWithRetry(fullPrompt);
+  const rawText = await generateTextWithRetry(fullPrompt, 0.1);
   const text = extractJsonObject(rawText);
   const parsed = JSON.parse(text) as {
     valid: boolean;
     canonicalName: string;
+    estimatedRankBucket?: string;
+    estimatedSharePct?: number;
     tier: string;
-    estimatedPercent: string;
+    estimatedPercent?: string;
     reason: string;
   };
 
@@ -394,21 +730,17 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
     };
   }
 
-  const safeTier: Exclude<RarityTierId, 'missed'> = VALID_AI_TIERS.has(
-    parsed.tier as Exclude<RarityTierId, 'missed'>
-  )
-    ? (parsed.tier as Exclude<RarityTierId, 'missed'>)
-    : 'rare';
-  const def = TIERS[safeTier];
+  const reconciled = reconcileRankedTier(parsed);
+  const def = TIERS[reconciled.tier];
 
   return {
     valid: true,
     canonicalName: parsed.canonicalName || titleCase(rawAnswer.trim()),
-    tier: safeTier,
+    tier: reconciled.tier,
     points: def.points,
     meters: def.meters,
-    estimatedPercent: parsed.estimatedPercent || TIER_PERCENT_RANGES[safeTier],
-    reason: parsed.reason || TIER_BANK_REASONS[safeTier],
+    estimatedPercent: reconciled.estimatedPercent,
+    reason: parsed.reason || TIER_BANK_REASONS[reconciled.tier],
     source: 'ai',
   };
 }
@@ -419,11 +751,13 @@ async function startServer() {
 
   app.post('/api/judge', async (req, res) => {
     try {
-      const { promptId, promptText, promptHint, answer } = (req.body ?? {}) as {
+      const { promptId, promptText, promptHint, answer, samplePlankton, sampleKrillion } = (req.body ?? {}) as {
         promptId?: unknown;
         promptText?: unknown;
         promptHint?: unknown;
         answer?: unknown;
+        samplePlankton?: unknown;
+        sampleKrillion?: unknown;
       };
 
       if (typeof promptText !== 'string' || typeof answer !== 'string') {
@@ -436,6 +770,10 @@ async function startServer() {
         typeof promptHint === 'string' ? promptHint.trim().slice(0, 240) : undefined;
       const cleanPromptId =
         typeof promptId === 'string' ? promptId.trim().slice(0, 80) : undefined;
+      const cleanSamplePlankton =
+        typeof samplePlankton === 'string' ? samplePlankton.trim().slice(0, 80) : undefined;
+      const cleanSampleKrillion =
+        typeof sampleKrillion === 'string' ? sampleKrillion.trim().slice(0, 80) : undefined;
       const trimmed = answer.trim();
 
       if (cleanPromptText.length === 0 || cleanPromptText.length > 240) {
@@ -451,7 +789,7 @@ async function startServer() {
         return;
       }
 
-      // 1. Check curated bank first for instant 0ms validation
+      // 1. Check curated bank first for instant 0ms calibrated validation
       if (cleanPromptId) {
         const bankHit = lookupInCuratedBank(cleanPromptId, trimmed);
         if (bankHit) {
@@ -468,8 +806,12 @@ async function startServer() {
         return;
       }
 
-      // 3. Evaluate via Gemini AI Judge
-      const aiResult = await judgeWithGemini(cleanPromptText, cleanPromptHint, trimmed);
+      // 3. Evaluate via calibrated Gemini / Gemma AI Judge with prompt-specific anchors
+      const aiResult = await judgeWithGemini(cleanPromptText, cleanPromptHint, trimmed, {
+        promptId: cleanPromptId,
+        samplePlankton: cleanSamplePlankton,
+        sampleKrillion: cleanSampleKrillion,
+      });
       setCacheBounded(cacheKey, aiResult);
       res.json(aiResult);
     } catch (err) {
@@ -501,10 +843,6 @@ async function startServer() {
 
   app.post('/api/endless-prompt', async (req, res) => {
     try {
-      if (!getApiKey()) {
-        res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
-        return;
-      }
       const { excludeTexts = [], recentPrompts = [] } = (req.body ?? {}) as {
         excludeTexts?: unknown;
         recentPrompts?: unknown;
@@ -517,27 +855,19 @@ async function startServer() {
               .filter(Boolean)
           : [];
       const excluded = [...sanitizeList(excludeTexts), ...sanitizeList(recentPrompts)];
-      const rawText = await generateTextWithRetry(
-        `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt (like "Name a spice", "Name a bridge", "Name a constellation", "Name a mammal that glides").
-Avoid these already-used prompts: ${excluded.slice(-20).join('; ')}.
-
-Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
-{"text": "Name a ...", "hint": "Short 3-6 word clarification", "samplePlankton": "Most obvious common answer", "sampleKrillion": "Ultra-rare valid answer"}`
-      );
-
-      const parsed = JSON.parse(extractJsonObject(rawText || '{}')) as {
-        text: string;
-        hint: string;
-        samplePlankton: string;
-        sampleKrillion: string;
-      };
+      const generated = await generateMatchPromptWithFallback(excluded);
+      const bankMatch = generated.source === 'bank' ? findPromptById(generated.id) : undefined;
+      if (bankMatch) {
+        res.json(bankMatch);
+        return;
+      }
       res.json({
-        id: `ai-${Date.now()}`,
-        text: parsed.text,
+        id: generated.id,
+        text: generated.text,
         category: 'culture_everyday',
-        hint: parsed.hint,
-        samplePlankton: parsed.samplePlankton,
-        sampleKrillion: parsed.sampleKrillion,
+        hint: generated.hint,
+        samplePlankton: generated.samplePlankton,
+        sampleKrillion: generated.sampleKrillion,
         knownAnswers: {
           plankton: [],
           too_clever: [],
@@ -549,8 +879,799 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
       });
     } catch (err) {
       console.error('[Endless Prompt Error]', err);
-      res.status(502).json({ error: 'Could not generate a new endless prompt.' });
+      const fallback = getRandomFallbackPrompt();
+      res.json(fallback);
     }
+  });
+
+  const httpServer = http.createServer(app);
+
+  // ==================== SOCKET.IO 1v1 VERSUS ENGINE ====================
+  const io = new SocketIOServer(httpServer, {
+    path: '/socket.io',
+    cors: {
+      origin: true,
+      methods: ['GET', 'POST'],
+    },
+  });
+
+  const VALID_SKINS = new Set<KrillSkinId>([
+    'classic_coral',
+    'biolum_cyan',
+    'golden_shrimp',
+    'royal_violet',
+    'ghost_albino',
+  ]);
+  const VALID_BUDDIES = new Set<DiveBuddyId>([
+    'krill',
+    'pufferfish',
+    'moon_jelly',
+    'giant_squid',
+    'dumbo_octopus',
+    'anglerfish',
+    'coelacanth',
+    'leviathan',
+  ]);
+  const ROOM_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const MAX_VERSUS_ROOMS = 250;
+  const VERSUS_ROUND_MS = 25_000;
+  const VERSUS_REVEAL_AUTO_MS = 9_000;
+  const VERSUS_ENDLESS_REVEAL_MS = 14_000;
+
+  interface InternalPlayer {
+    socketId: string;
+    name: string;
+    skin: KrillSkinId;
+    buddy: DiveBuddyId;
+    score: number;
+    depth: number;
+    lockedIn: boolean;
+    readyForNext: boolean;
+    wantsRematch: boolean;
+    connected: boolean;
+    isHost: boolean;
+  }
+
+  interface InternalRoom {
+    roomCode: string;
+    phase: VersusPhase;
+    totalRounds: VersusFormat;
+    roundNumber: number;
+    currentPrompt: VersusPromptPayload | null;
+    roundEndsAt: number | null;
+    revealAutoAdvanceAt: number | null;
+    players: Map<string, InternalPlayer>;
+    pendingSubmissions: Map<string, VersusRoundPlayerResult>;
+    submittingSockets: Set<string>;
+    usedPromptTexts: string[];
+    prefetchedPrompt: Promise<VersusPromptPayload> | null;
+    lastRound: VersusRoundRecord | null;
+    history: VersusRoundRecord[];
+    winnerSocketId: string | 'tie' | null;
+    opponentLeft: boolean;
+    notice?: string;
+    roundTimer?: ReturnType<typeof setTimeout>;
+    revealTimer?: ReturnType<typeof setTimeout>;
+    lastActivityAt: number;
+  }
+
+  interface QueuedDiver {
+    socketId: string;
+    name: string;
+    skin: KrillSkinId;
+    buddy: DiveBuddyId;
+    queuedAt: number;
+  }
+
+  const versusRooms = new Map<string, InternalRoom>();
+  const socketToRoom = new Map<string, string>();
+  const quickMatchQueue: QueuedDiver[] = [];
+
+  function sanitizeName(raw: unknown): string {
+    if (typeof raw !== 'string') return 'Deep Diver';
+    const cleaned = raw.replace(/[^\w\s-]/g, '').trim().slice(0, 18);
+    return cleaned.length > 0 ? cleaned : 'Deep Diver';
+  }
+
+  function sanitizeSkin(raw: unknown): KrillSkinId {
+    return typeof raw === 'string' && VALID_SKINS.has(raw as KrillSkinId)
+      ? (raw as KrillSkinId)
+      : 'classic_coral';
+  }
+
+  function sanitizeBuddy(raw: unknown): DiveBuddyId {
+    return typeof raw === 'string' && VALID_BUDDIES.has(raw as DiveBuddyId)
+      ? (raw as DiveBuddyId)
+      : 'krill';
+  }
+
+  function sanitizeFormat(raw: unknown): VersusFormat {
+    if (raw === 5 || raw === 7 || raw === 0) return raw;
+    return 5;
+  }
+
+  function sanitizeRoomCode(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  }
+
+  function generateRoomCode(): string {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const bytes = crypto.randomBytes(5);
+      let code = '';
+      for (let i = 0; i < 5; i++) {
+        code += ROOM_CHARSET[bytes[i] % ROOM_CHARSET.length];
+      }
+      if (!versusRooms.has(code)) return code;
+    }
+    return crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 5);
+  }
+
+  function clearRoomTimers(room: InternalRoom): void {
+    if (room.roundTimer) {
+      clearTimeout(room.roundTimer);
+      room.roundTimer = undefined;
+    }
+    if (room.revealTimer) {
+      clearTimeout(room.revealTimer);
+      room.revealTimer = undefined;
+    }
+  }
+
+  function serializeRoom(room: InternalRoom): VersusRoomState {
+    const players: VersusPlayerPublic[] = Array.from(room.players.values()).map((p) => ({
+      socketId: p.socketId,
+      name: p.name,
+      skin: p.skin,
+      buddy: p.buddy,
+      score: p.score,
+      depth: p.depth,
+      lockedIn: p.lockedIn,
+      readyForNext: p.readyForNext,
+      wantsRematch: p.wantsRematch,
+      connected: p.connected,
+      isHost: p.isHost,
+    }));
+
+    return {
+      roomCode: room.roomCode,
+      phase: room.phase,
+      totalRounds: room.totalRounds,
+      roundNumber: room.roundNumber,
+      currentPrompt: room.currentPrompt,
+      roundEndsAt: room.roundEndsAt,
+      revealAutoAdvanceAt: room.revealAutoAdvanceAt,
+      players,
+      lastRound: room.lastRound,
+      history: room.history,
+      winnerSocketId: room.winnerSocketId,
+      opponentLeft: room.opponentLeft,
+      notice: room.notice,
+    };
+  }
+
+  function broadcastRoomState(room: InternalRoom): void {
+    room.lastActivityAt = Date.now();
+    io.to(room.roomCode).emit('versus:state', serializeRoom(room));
+  }
+
+  function computeMatchWinner(room: InternalRoom): string | 'tie' | null {
+    const list = Array.from(room.players.values());
+    if (list.length < 2) {
+      return list[0]?.socketId ?? null;
+    }
+    const [a, b] = list;
+    if (a.score > b.score) return a.socketId;
+    if (b.score > a.score) return b.socketId;
+    if (a.depth > b.depth) return a.socketId;
+    if (b.depth > a.depth) return b.socketId;
+    return 'tie';
+  }
+
+  async function evaluateVersusAnswer(
+    prompt: VersusPromptPayload,
+    rawAnswer: string
+  ): Promise<JudgeResult> {
+    const trimmed = rawAnswer.trim();
+
+    if (prompt.source === 'bank') {
+      const bankHit = lookupInCuratedBank(prompt.id, trimmed);
+      if (bankHit) return bankHit;
+    }
+
+    const cacheKey = `${prompt.id}::${stripLeadingArticle(normalizeAnswer(trimmed))}`;
+    const cached = judgeCache.get(cacheKey);
+    if (cached) {
+      return { ...cached, source: 'cache' };
+    }
+
+    const aiResult = await judgeWithGemini(prompt.text, prompt.hint, trimmed, {
+      promptId: prompt.source === 'bank' ? prompt.id : undefined,
+      samplePlankton: prompt.samplePlankton,
+      sampleKrillion: prompt.sampleKrillion,
+    });
+    setCacheBounded(cacheKey, aiResult);
+    return aiResult;
+  }
+
+  async function launchNextRound(room: InternalRoom): Promise<void> {
+    if (!versusRooms.has(room.roomCode)) return;
+    if (room.opponentLeft || room.players.size < 2) {
+      finishMatch(room);
+      return;
+    }
+
+    clearRoomTimers(room);
+    room.phase = 'GENERATING';
+    room.roundNumber += 1;
+    room.roundEndsAt = null;
+    room.revealAutoAdvanceAt = null;
+    room.pendingSubmissions.clear();
+    room.submittingSockets.clear();
+    room.notice = undefined;
+
+    for (const p of room.players.values()) {
+      p.lockedIn = false;
+      p.readyForNext = false;
+    }
+    broadcastRoomState(room);
+
+    const promptPromise =
+      room.prefetchedPrompt ?? generateMatchPromptWithFallback(room.usedPromptTexts);
+    room.prefetchedPrompt = null;
+
+    const prompt = await promptPromise;
+
+    // Room could have closed or opponent could have left during async AI prompt generation
+    if (!versusRooms.has(room.roomCode) || room.opponentLeft || room.players.size < 2) {
+      return;
+    }
+
+    room.currentPrompt = prompt;
+    room.usedPromptTexts.push(prompt.text);
+    room.phase = 'PLAYING';
+    room.roundEndsAt = Date.now() + VERSUS_ROUND_MS;
+    broadcastRoomState(room);
+
+    // Pre-generate the NEXT round's prompt in the background if another round is possible
+    const hasMoreRounds = room.totalRounds === 0 || room.roundNumber < room.totalRounds;
+    if (hasMoreRounds) {
+      const excludeForNext = [...room.usedPromptTexts];
+      room.prefetchedPrompt = generateMatchPromptWithFallback(excludeForNext).catch(() =>
+        curatedToVersusPrompt(getRandomFallbackPrompt(excludeForNext))
+      );
+    }
+
+    const activeRound = room.roundNumber;
+    room.roundTimer = setTimeout(() => {
+      if (room.phase === 'PLAYING' && room.roundNumber === activeRound) {
+        resolveCurrentRound(room);
+      }
+    }, VERSUS_ROUND_MS + 200);
+  }
+
+  function finishMatch(room: InternalRoom): void {
+    clearRoomTimers(room);
+    room.phase = 'MATCH_OVER';
+    room.roundEndsAt = null;
+    room.revealAutoAdvanceAt = null;
+    room.winnerSocketId = computeMatchWinner(room);
+    for (const p of room.players.values()) {
+      p.wantsRematch = false;
+      p.readyForNext = false;
+    }
+    broadcastRoomState(room);
+  }
+
+  function resolveCurrentRound(room: InternalRoom): void {
+    if (room.phase !== 'PLAYING' || !room.currentPrompt) return;
+    clearRoomTimers(room);
+
+    const results: Record<string, VersusRoundPlayerResult> = {};
+    const playerList = Array.from(room.players.values());
+
+    for (const player of playerList) {
+      const submitted = room.pendingSubmissions.get(player.socketId);
+      if (submitted) {
+        results[player.socketId] = submitted;
+        player.score += submitted.points;
+        player.depth += submitted.meters;
+      } else {
+        results[player.socketId] = {
+          socketId: player.socketId,
+          name: player.name,
+          answer: '',
+          canonicalName: 'No Answer',
+          tier: 'missed',
+          points: 0,
+          meters: 0,
+          estimatedPercent: '0%',
+          reason: 'Out of oxygen before locking in!',
+        };
+      }
+      player.readyForNext = false;
+    }
+
+    let roundWinner: string | 'tie' | null = null;
+    let sameAnswerClash = false;
+
+    if (playerList.length === 2) {
+      const [pA, pB] = playerList;
+      const rA = results[pA.socketId];
+      const rB = results[pB.socketId];
+
+      if (rA.points > rB.points) roundWinner = pA.socketId;
+      else if (rB.points > rA.points) roundWinner = pB.socketId;
+      else roundWinner = 'tie';
+
+      if (rA.tier !== 'missed' && rB.tier !== 'missed') {
+        const normA = stripLeadingArticle(normalizeAnswer(rA.canonicalName || rA.answer));
+        const normB = stripLeadingArticle(normalizeAnswer(rB.canonicalName || rB.answer));
+        if (normA.length > 0 && normA === normB) {
+          sameAnswerClash = true;
+        }
+      }
+    }
+
+    const record: VersusRoundRecord = {
+      roundNumber: room.roundNumber,
+      prompt: room.currentPrompt,
+      results,
+      winnerSocketId: roundWinner,
+      sameAnswerClash,
+    };
+
+    room.lastRound = record;
+    room.history.push(record);
+    room.phase = 'ROUND_REVEAL';
+    room.roundEndsAt = null;
+
+    const autoMs = room.totalRounds === 0 ? VERSUS_ENDLESS_REVEAL_MS : VERSUS_REVEAL_AUTO_MS;
+    room.revealAutoAdvanceAt = Date.now() + autoMs;
+    broadcastRoomState(room);
+
+    const revealedRound = room.roundNumber;
+    room.revealTimer = setTimeout(() => {
+      if (room.phase === 'ROUND_REVEAL' && room.roundNumber === revealedRound) {
+        advanceAfterReveal(room);
+      }
+    }, autoMs + 150);
+  }
+
+  function advanceAfterReveal(room: InternalRoom): void {
+    if (room.phase !== 'ROUND_REVEAL') return;
+    clearRoomTimers(room);
+    if (room.totalRounds > 0 && room.roundNumber >= room.totalRounds) {
+      finishMatch(room);
+    } else {
+      void launchNextRound(room);
+    }
+  }
+
+  function removeFromQueue(socketId: string): void {
+    const idx = quickMatchQueue.findIndex((q) => q.socketId === socketId);
+    if (idx !== -1) {
+      quickMatchQueue.splice(idx, 1);
+    }
+  }
+
+  function removePlayerFromCurrentRoom(socket: Socket): void {
+    removeFromQueue(socket.id);
+    const code = socketToRoom.get(socket.id);
+    if (!code) return;
+    socketToRoom.delete(socket.id);
+    socket.leave(code);
+
+    const room = versusRooms.get(code);
+    if (!room) return;
+
+    const leaving = room.players.get(socket.id);
+    room.players.delete(socket.id);
+
+    if (room.players.size === 0) {
+      clearRoomTimers(room);
+      versusRooms.delete(code);
+      return;
+    }
+
+    const [remaining] = Array.from(room.players.values());
+    if (remaining) {
+      remaining.isHost = true;
+    }
+
+    if (room.phase === 'LOBBY') {
+      room.notice = `${leaving?.name ?? 'Opponent'} left the lobby.`;
+      broadcastRoomState(room);
+    } else {
+      clearRoomTimers(room);
+      room.opponentLeft = true;
+      room.phase = 'MATCH_OVER';
+      room.roundEndsAt = null;
+      room.revealAutoAdvanceAt = null;
+      room.winnerSocketId = remaining?.socketId ?? null;
+      room.notice = `${leaving?.name ?? 'Opponent'} surfaced early — you win by default!`;
+      broadcastRoomState(room);
+    }
+  }
+
+  // Sweep abandoned rooms every 60s
+  const roomSweepInterval = setInterval(() => {
+    const now = Date.now();
+    for (const [code, room] of versusRooms.entries()) {
+      if (room.players.size === 0 || now - room.lastActivityAt > 30 * 60_000) {
+        clearRoomTimers(room);
+        versusRooms.delete(code);
+      }
+    }
+  }, 60_000);
+  roomSweepInterval.unref();
+
+  io.on('connection', (socket) => {
+    socket.on(
+      'versus:create',
+      (
+        payload: { name?: unknown; skin?: unknown; buddy?: unknown; totalRounds?: unknown } = {},
+        ack?: (res: { ok: boolean; roomCode?: string; error?: string }) => void
+      ) => {
+        removePlayerFromCurrentRoom(socket);
+        if (versusRooms.size >= MAX_VERSUS_ROOMS) {
+          ack?.({ ok: false, error: 'All duel trenches are currently full. Try again shortly.' });
+          return;
+        }
+
+        const roomCode = generateRoomCode();
+        const player: InternalPlayer = {
+          socketId: socket.id,
+          name: sanitizeName(payload.name),
+          skin: sanitizeSkin(payload.skin),
+          buddy: sanitizeBuddy(payload.buddy),
+          score: 0,
+          depth: 0,
+          lockedIn: false,
+          readyForNext: false,
+          wantsRematch: false,
+          connected: true,
+          isHost: true,
+        };
+
+        const room: InternalRoom = {
+          roomCode,
+          phase: 'LOBBY',
+          totalRounds: sanitizeFormat(payload.totalRounds),
+          roundNumber: 0,
+          currentPrompt: null,
+          roundEndsAt: null,
+          revealAutoAdvanceAt: null,
+          players: new Map([[socket.id, player]]),
+          pendingSubmissions: new Map(),
+          submittingSockets: new Set(),
+          usedPromptTexts: [],
+          prefetchedPrompt: null,
+          lastRound: null,
+          history: [],
+          winnerSocketId: null,
+          opponentLeft: false,
+          lastActivityAt: Date.now(),
+        };
+
+        versusRooms.set(roomCode, room);
+        socketToRoom.set(socket.id, roomCode);
+        socket.join(roomCode);
+
+        ack?.({ ok: true, roomCode });
+        broadcastRoomState(room);
+      }
+    );
+
+    socket.on(
+      'versus:join',
+      (
+        payload: { roomCode?: unknown; name?: unknown; skin?: unknown; buddy?: unknown } = {},
+        ack?: (res: { ok: boolean; error?: string }) => void
+      ) => {
+        removePlayerFromCurrentRoom(socket);
+        const code = sanitizeRoomCode(payload.roomCode);
+        if (code.length < 4) {
+          ack?.({ ok: false, error: 'Enter a valid 5-character room code.' });
+          return;
+        }
+
+        const room = versusRooms.get(code);
+        if (!room) {
+          ack?.({ ok: false, error: `Room "${code}" was not found.` });
+          return;
+        }
+        if (room.phase !== 'LOBBY') {
+          ack?.({ ok: false, error: 'That duel is already underway!' });
+          return;
+        }
+        if (room.players.size >= 2) {
+          ack?.({ ok: false, error: 'That room already has 2 divers.' });
+          return;
+        }
+
+        const player: InternalPlayer = {
+          socketId: socket.id,
+          name: sanitizeName(payload.name),
+          skin: sanitizeSkin(payload.skin),
+          buddy: sanitizeBuddy(payload.buddy),
+          score: 0,
+          depth: 0,
+          lockedIn: false,
+          readyForNext: false,
+          wantsRematch: false,
+          connected: true,
+          isHost: false,
+        };
+
+        room.players.set(socket.id, player);
+        room.opponentLeft = false;
+        room.notice = undefined;
+        socketToRoom.set(socket.id, code);
+        socket.join(code);
+
+        ack?.({ ok: true });
+        broadcastRoomState(room);
+      }
+    );
+
+    socket.on(
+      'versus:quickmatch',
+      (payload: { name?: unknown; skin?: unknown; buddy?: unknown } = {}) => {
+        removePlayerFromCurrentRoom(socket);
+
+        const diver: QueuedDiver = {
+          socketId: socket.id,
+          name: sanitizeName(payload.name),
+          skin: sanitizeSkin(payload.skin),
+          buddy: sanitizeBuddy(payload.buddy),
+          queuedAt: Date.now(),
+        };
+
+        // Prune disconnected sockets from queue
+        while (quickMatchQueue.length > 0) {
+          const opponent = quickMatchQueue.shift()!;
+          const opponentSocket = io.sockets.sockets.get(opponent.socketId);
+          if (!opponentSocket || !opponentSocket.connected || opponent.socketId === socket.id) {
+            continue;
+          }
+
+          // Match found! Create room and launch immediately
+          const roomCode = generateRoomCode();
+          const p1: InternalPlayer = {
+            socketId: opponent.socketId,
+            name: opponent.name,
+            skin: opponent.skin,
+            buddy: opponent.buddy,
+            score: 0,
+            depth: 0,
+            lockedIn: false,
+            readyForNext: false,
+            wantsRematch: false,
+            connected: true,
+            isHost: true,
+          };
+          const p2: InternalPlayer = {
+            socketId: diver.socketId,
+            name: diver.name,
+            skin: diver.skin,
+            buddy: diver.buddy,
+            score: 0,
+            depth: 0,
+            lockedIn: false,
+            readyForNext: false,
+            wantsRematch: false,
+            connected: true,
+            isHost: false,
+          };
+
+          const room: InternalRoom = {
+            roomCode,
+            phase: 'LOBBY',
+            totalRounds: 5,
+            roundNumber: 0,
+            currentPrompt: null,
+            roundEndsAt: null,
+            revealAutoAdvanceAt: null,
+            players: new Map([
+              [p1.socketId, p1],
+              [p2.socketId, p2],
+            ]),
+            pendingSubmissions: new Map(),
+            submittingSockets: new Set(),
+            usedPromptTexts: [],
+            prefetchedPrompt: null,
+            lastRound: null,
+            history: [],
+            winnerSocketId: null,
+            opponentLeft: false,
+            lastActivityAt: Date.now(),
+          };
+
+          versusRooms.set(roomCode, room);
+          socketToRoom.set(p1.socketId, roomCode);
+          socketToRoom.set(p2.socketId, roomCode);
+          opponentSocket.join(roomCode);
+          socket.join(roomCode);
+
+          void launchNextRound(room);
+          return;
+        }
+
+        quickMatchQueue.push(diver);
+        socket.emit('versus:queued', { waitingCount: quickMatchQueue.length });
+      }
+    );
+
+    socket.on('versus:cancel_queue', () => {
+      removeFromQueue(socket.id);
+      socket.emit('versus:queue_cancelled');
+    });
+
+    socket.on('versus:set_format', (payload: { totalRounds?: unknown } = {}) => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'LOBBY') return;
+      const player = room.players.get(socket.id);
+      if (!player?.isHost) return;
+      room.totalRounds = sanitizeFormat(payload.totalRounds);
+      broadcastRoomState(room);
+    });
+
+    socket.on('versus:start', () => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'LOBBY') return;
+      const player = room.players.get(socket.id);
+      if (!player?.isHost) return;
+      if (room.players.size < 2) {
+        socket.emit('versus:error', { message: 'Wait for a second diver to join first.' });
+        return;
+      }
+      void launchNextRound(room);
+    });
+
+    socket.on('versus:submit', async (payload: { answer?: unknown } = {}) => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'PLAYING' || !room.currentPrompt) return;
+
+      const player = room.players.get(socket.id);
+      if (!player || player.lockedIn || room.submittingSockets.has(socket.id)) return;
+
+      const rawAnswer = typeof payload.answer === 'string' ? payload.answer.trim() : '';
+      if (rawAnswer.length === 0) {
+        socket.emit('versus:rejected', { reason: 'Type an answer before diving!' });
+        return;
+      }
+      if (rawAnswer.length > 80) {
+        socket.emit('versus:rejected', { reason: 'Keep your answer short and specific.' });
+        return;
+      }
+
+      const activeRound = room.roundNumber;
+      const promptSnapshot = room.currentPrompt;
+      room.submittingSockets.add(socket.id);
+      socket.emit('versus:judging', { answer: rawAnswer });
+
+      try {
+        const result = await evaluateVersusAnswer(promptSnapshot, rawAnswer);
+
+        // Ensure round is still active
+        if (room.phase !== 'PLAYING' || room.roundNumber !== activeRound) return;
+
+        if (!result.valid) {
+          socket.emit('versus:rejected', {
+            reason: result.reason || "Doesn't fit the prompt — try another!",
+          });
+          return;
+        }
+
+        const entry: VersusRoundPlayerResult = {
+          socketId: player.socketId,
+          name: player.name,
+          answer: rawAnswer,
+          canonicalName: result.canonicalName,
+          tier: result.tier,
+          points: result.points,
+          meters: result.meters,
+          estimatedPercent: result.estimatedPercent,
+          reason: result.reason,
+        };
+
+        room.pendingSubmissions.set(player.socketId, entry);
+        player.lockedIn = true;
+
+        socket.emit('versus:locked', {
+          answer: rawAnswer,
+          canonicalName: result.canonicalName,
+        });
+
+        const allLocked = Array.from(room.players.values()).every((p) => p.lockedIn);
+        if (allLocked) {
+          resolveCurrentRound(room);
+        } else {
+          broadcastRoomState(room);
+        }
+      } catch (err) {
+        console.error('[Versus Judge Error]', err);
+        socket.emit('versus:rejected', {
+          reason: 'Judge connection hiccup — hit Drop again!',
+        });
+      } finally {
+        room.submittingSockets.delete(socket.id);
+      }
+    });
+
+    socket.on('versus:next_ready', () => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'ROUND_REVEAL') return;
+      const player = room.players.get(socket.id);
+      if (!player) return;
+
+      player.readyForNext = true;
+      const allReady = Array.from(room.players.values()).every((p) => p.readyForNext);
+      if (allReady) {
+        advanceAfterReveal(room);
+      } else {
+        broadcastRoomState(room);
+      }
+    });
+
+    socket.on('versus:end_endless', () => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.totalRounds !== 0 || room.phase !== 'ROUND_REVEAL') return;
+      if (room.history.length === 0) return;
+      finishMatch(room);
+    });
+
+    socket.on('versus:rematch', () => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'MATCH_OVER' || room.opponentLeft || room.players.size < 2) {
+        return;
+      }
+      const player = room.players.get(socket.id);
+      if (!player) return;
+
+      player.wantsRematch = !player.wantsRematch;
+      const allWant = Array.from(room.players.values()).every((p) => p.wantsRematch);
+      if (allWant) {
+        room.roundNumber = 0;
+        room.currentPrompt = null;
+        room.lastRound = null;
+        room.history = [];
+        room.winnerSocketId = null;
+        room.opponentLeft = false;
+        room.notice = undefined;
+        for (const p of room.players.values()) {
+          p.score = 0;
+          p.depth = 0;
+          p.lockedIn = false;
+          p.readyForNext = false;
+          p.wantsRematch = false;
+        }
+        void launchNextRound(room);
+      } else {
+        broadcastRoomState(room);
+      }
+    });
+
+    socket.on('versus:leave', () => {
+      removePlayerFromCurrentRoom(socket);
+    });
+
+    socket.on('disconnect', () => {
+      removePlayerFromCurrentRoom(socket);
+    });
   });
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -569,8 +1690,8 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
   }
 
   const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Krillion server listening on http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Krillion server + Socket.IO listening on http://0.0.0.0:${PORT}`);
   });
 }
 

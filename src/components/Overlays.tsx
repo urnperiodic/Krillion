@@ -11,6 +11,7 @@ import {
   Settings,
   Shirt,
   Sparkles,
+  Swords,
   Trophy,
   X,
 } from 'lucide-react';
@@ -105,6 +106,7 @@ interface NavigationDrawerProps {
   gamesPlayed: number;
   onOpenAreas: () => void;
   onStartEndless: () => void;
+  onOpenVersus: () => void;
   onOpenThemes: () => void;
   onOpenWardrobe: () => void;
   onOpenSettings: () => void;
@@ -118,6 +120,7 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
   gamesPlayed,
   onOpenAreas,
   onStartEndless,
+  onOpenVersus,
   onOpenThemes,
   onOpenWardrobe,
   onOpenSettings,
@@ -177,6 +180,15 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
               >
                 <InfinityIcon className="h-4 w-4 text-[#43e8ff]" />
                 <span>Endless Dive ∞</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navAction(onOpenVersus)}
+                className="flex w-full items-center gap-3 border border-[#ff4f7b]/65 bg-[#230c1a] px-3.5 py-2.5 text-left text-xs font-semibold tracking-wider text-[#ffd6e2] uppercase transition hover:border-[#ff4f7b] hover:bg-[#381228] hover:text-white"
+              >
+                <Swords className="h-4 w-4 text-[#ff4f7b]" />
+                <span>1v1 Versus Duel</span>
               </button>
 
               <button

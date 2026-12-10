@@ -14,7 +14,7 @@ export type OceanZoneId =
   | 'abyssal'
   | 'hadal';
 
-export type GameMode = 'daily' | 'endless' | 'themed' | 'area' | 'puffer_party' | 'archive';
+export type GameMode = 'daily' | 'endless' | 'themed' | 'area' | 'puffer_party' | 'archive' | 'versus';
 
 export type ThemePackId =
   | 'science_tech'
@@ -193,4 +193,67 @@ export interface PlayerSettings {
   reducedMotion: boolean;
   colorblindSymbols: boolean;
   scanlinesEnabled: boolean;
+}
+
+// ==================== 1v1 VERSUS (SOCKET.IO) ====================
+export type VersusPhase = 'LOBBY' | 'GENERATING' | 'PLAYING' | 'ROUND_REVEAL' | 'MATCH_OVER';
+export type VersusFormat = 5 | 7 | 0; // 0 = Endless 1v1
+
+export interface VersusPromptPayload {
+  id: string;
+  text: string;
+  hint?: string;
+  samplePlankton: string;
+  sampleKrillion: string;
+  source: 'ai' | 'bank';
+}
+
+export interface VersusPlayerPublic {
+  socketId: string;
+  name: string;
+  skin: KrillSkinId;
+  buddy: DiveBuddyId;
+  score: number;
+  depth: number;
+  lockedIn: boolean;
+  readyForNext: boolean;
+  wantsRematch: boolean;
+  connected: boolean;
+  isHost: boolean;
+}
+
+export interface VersusRoundPlayerResult {
+  socketId: string;
+  name: string;
+  answer: string;
+  canonicalName: string;
+  tier: RarityTierId;
+  points: number;
+  meters: number;
+  estimatedPercent: string;
+  reason: string;
+}
+
+export interface VersusRoundRecord {
+  roundNumber: number;
+  prompt: VersusPromptPayload;
+  results: Record<string, VersusRoundPlayerResult>;
+  winnerSocketId: string | 'tie' | null;
+  sameAnswerClash: boolean;
+}
+
+export interface VersusRoomState {
+  roomCode: string;
+  phase: VersusPhase;
+  totalRounds: VersusFormat;
+  roundNumber: number;
+  currentPrompt: VersusPromptPayload | null;
+  roundEndsAt: number | null;
+  revealAutoAdvanceAt: number | null;
+  players: VersusPlayerPublic[];
+  lastRound: VersusRoundRecord | null;
+  history: VersusRoundRecord[];
+  winnerSocketId: string | 'tie' | null;
+  opponentLeft: boolean;
+  notice?: string;
 }

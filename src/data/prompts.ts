@@ -1,7 +1,9 @@
 import type { CuratedPrompt, ThemePackId } from '../types/game';
 import { getDailyDiveNumber } from './ocean';
+import { EXTRA_PROMPTS } from './extraPrompts';
+import { EXPANDED_PROMPTS } from './expandedPrompts';
 
-export const PROMPTS: CuratedPrompt[] = [
+const BASE_PROMPTS: CuratedPrompt[] = [
   // ==================== SCIENCE & TECH ====================
   {
     id: 'obj-lens',
@@ -972,6 +974,103 @@ export const PROMPTS: CuratedPrompt[] = [
   },
 ];
 
+export const PROMPTS: CuratedPrompt[] = [
+  ...BASE_PROMPTS,
+  ...EXTRA_PROMPTS,
+  ...EXPANDED_PROMPTS,
+];
+
+function cryptoRandomFloat(): number {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    cryptoObj.getRandomValues(buf);
+    return buf[0] / 4294967296;
+  }
+  return Math.random();
+}
+
+export function fisherYatesShuffle<T>(items: readonly T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(cryptoRandomFloat() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+const RECENT_PROMPT_HISTORY_KEY = 'krillion_recent_prompt_ids_v1';
+const MAX_RECENT_HISTORY = 50;
+let memoryRecentIds: string[] = [];
+
+function getRecentPromptIds(): string[] {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(RECENT_PROMPT_HISTORY_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === 'string').slice(-MAX_RECENT_HISTORY);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return memoryRecentIds;
+}
+
+export function rememberPromptIds(ids: string[]): void {
+  const merged = [...getRecentPromptIds(), ...ids];
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (let i = merged.length - 1; i >= 0; i--) {
+    if (!seen.has(merged[i])) {
+      seen.add(merged[i]);
+      deduped.unshift(merged[i]);
+    }
+  }
+  const trimmed = deduped.slice(-MAX_RECENT_HISTORY);
+  memoryRecentIds = trimmed;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(RECENT_PROMPT_HISTORY_KEY, JSON.stringify(trimmed));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Truly randomized prompt ordering:
+ * 1. Uses crypto-backed Fisher-Yates shuffle (zero sort-comparator bias).
+ * 2. Deprioritizes prompts seen in recent runs so every dive feels genuinely fresh.
+ * 3. Avoids clustering identical categories back-to-back where possible.
+ */
+function pickRandomizedOrder(pool: CuratedPrompt[], extraExcludeIds: string[] = []): CuratedPrompt[] {
+  const recentSet = new Set<string>([...getRecentPromptIds(), ...extraExcludeIds]);
+  const fresh = fisherYatesShuffle(pool.filter((p) => !recentSet.has(p.id)));
+  const stale = fisherYatesShuffle(pool.filter((p) => recentSet.has(p.id)));
+  const combined = [...fresh, ...stale];
+
+  // Light anti-clumping pass: if two adjacent prompts share a category, swap with a later different category
+  for (let i = 1; i < combined.length - 1; i++) {
+    if (combined[i].category === combined[i - 1].category) {
+      const swapIdx = combined.findIndex(
+        (candidate, idx) => idx > i && candidate.category !== combined[i - 1].category
+      );
+      if (swapIdx !== -1 && swapIdx < i + 12) {
+        [combined[i], combined[swapIdx]] = [combined[swapIdx], combined[i]];
+      }
+    }
+  }
+
+  if (combined.length > 0) {
+    rememberPromptIds(combined.slice(0, Math.min(8, combined.length)).map((p) => p.id));
+  }
+  return combined;
+}
+
 function seededRandom(seed: number): () => number {
   let s = seed % 2147483647;
   if (s <= 0) s += 2147483646;
@@ -1024,14 +1123,21 @@ export function getDailyPrompts(dateKey: string): CuratedPrompt[] {
   return chosen;
 }
 
-export function getThemedPrompts(packId: ThemePackId): CuratedPrompt[] {
+export function getThemedPrompts(packId: ThemePackId, excludeIds: string[] = []): CuratedPrompt[] {
   const matching = PROMPTS.filter((p) => p.category === packId);
-  const shuffled = [...matching].sort(() => Math.random() - 0.5);
-  return shuffled.slice(0, 7);
+  return pickRandomizedOrder(matching, excludeIds);
 }
 
-export function getShuffledEndlessPrompts(): CuratedPrompt[] {
-  return [...PROMPTS].sort(() => Math.random() - 0.5);
+export function getShuffledEndlessPrompts(excludeIds: string[] = []): CuratedPrompt[] {
+  return pickRandomizedOrder(PROMPTS, excludeIds);
+}
+
+export function getRandomFallbackPrompt(excludeTexts: string[] = []): CuratedPrompt {
+  const excludedNorm = new Set(excludeTexts.map((t) => t.trim().toLowerCase()));
+  const available = PROMPTS.filter((p) => !excludedNorm.has(p.text.trim().toLowerCase()));
+  const pool = available.length > 0 ? available : PROMPTS;
+  const idx = Math.floor(cryptoRandomFloat() * pool.length);
+  return pool[idx];
 }
 
 export function findPromptById(id: string): CuratedPrompt | undefined {
