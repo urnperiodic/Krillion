@@ -29,6 +29,7 @@ import { soundEngine } from '../utils/sound';
 import { PixelBuddySprite, TierCreatureSprite } from './PixelSprites';
 
 const VERSUS_NAME_KEY = 'krillion_versus_name_v1';
+const VERSUS_CLIENT_ID_KEY = 'krillion_versus_client_id_v1';
 
 function loadSavedName(): string {
   try {
@@ -39,6 +40,30 @@ function loadSavedName(): string {
   }
   const suffix = Math.floor(100 + Math.random() * 900);
   return `Diver-${suffix}`;
+}
+
+function getOrCreateClientId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(VERSUS_CLIENT_ID_KEY);
+    if (existing && existing.length >= 6) return existing;
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `diver_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`
+        : `diver_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(VERSUS_CLIENT_ID_KEY, generated);
+    return generated;
+  } catch {
+    return `diver_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function parseRoomCodeInput(raw: string): string {
+  const trimmed = raw.trim();
+  const urlMatch = trimmed.match(/[?&]room=([A-Za-z0-9]{4,8})/i);
+  if (urlMatch) {
+    return urlMatch[1].toUpperCase();
+  }
+  return trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 }
 
 interface VersusArenaProps {
@@ -60,9 +85,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 }) => {
   const [playerName, setPlayerName] = useState<string>(() => loadSavedName());
   const [selectedFormat, setSelectedFormat] = useState<VersusFormat>(5);
-  const [joinCode, setJoinCode] = useState<string>(() =>
-    initialRoomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
-  );
+  const [joinCode, setJoinCode] = useState<string>(() => parseRoomCodeInput(initialRoomCode));
 
   const [mySocketId, setMySocketId] = useState<string | null>(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -79,10 +102,30 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
 
+  const clientIdRef = useRef<string>(getOrCreateClientId());
   const socketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastPhaseKeyRef = useRef<string>('');
   const lastTickSecRef = useRef<number>(99);
+  const activeRoomCodeRef = useRef<string | null>(null);
+  const autoJoinedInitialRef = useRef<boolean>(false);
+  const latestProfileRef = useRef({
+    name: playerName,
+    skin: selectedSkin,
+    buddy: selectedBuddy,
+  });
+
+  useEffect(() => {
+    latestProfileRef.current = {
+      name: playerName.trim() || 'Deep Diver',
+      skin: selectedSkin,
+      buddy: selectedBuddy,
+    };
+  }, [playerName, selectedSkin, selectedBuddy]);
+
+  useEffect(() => {
+    activeRoomCodeRef.current = roomState?.roomCode ?? null;
+  }, [roomState?.roomCode]);
 
   // Persist display name
   useEffect(() => {
@@ -98,7 +141,11 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   useEffect(() => {
     const socket = io({
       path: '/socket.io',
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 800,
+      reconnectionDelayMax: 4000,
     });
     socketRef.current = socket;
 
@@ -106,6 +153,47 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
       setIsConnected(true);
       setMySocketId(socket.id ?? null);
       setErrorMsg(null);
+
+      // 1. If we were already inside a room before a brief drop/tab switch, reattach seamlessly
+      if (activeRoomCodeRef.current) {
+        socket.emit(
+          'versus:rejoin',
+          {
+            roomCode: activeRoomCodeRef.current,
+            clientId: clientIdRef.current,
+          },
+          (res: { ok: boolean; error?: string }) => {
+            if (res && !res.ok) {
+              activeRoomCodeRef.current = null;
+              setRoomState(null);
+              if (res.error) setErrorMsg(res.error);
+            }
+          }
+        );
+        return;
+      }
+
+      // 2. If user opened an invite link (?room=XXXXX), auto-join immediately on first connect
+      const cleanInvite = parseRoomCodeInput(initialRoomCode);
+      if (cleanInvite.length >= 4 && !autoJoinedInitialRef.current) {
+        autoJoinedInitialRef.current = true;
+        const prof = latestProfileRef.current;
+        socket.emit(
+          'versus:join',
+          {
+            roomCode: cleanInvite,
+            name: prof.name,
+            skin: prof.skin,
+            buddy: prof.buddy,
+            clientId: clientIdRef.current,
+          },
+          (res: { ok: boolean; error?: string }) => {
+            if (res && !res.ok && res.error) {
+              setErrorMsg(res.error);
+            }
+          }
+        );
+      }
     });
 
     socket.on('disconnect', () => {
@@ -114,7 +202,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
     socket.on('connect_error', () => {
       setIsConnected(false);
-      setErrorMsg('Unable to reach the 1v1 duel server right now.');
+      setErrorMsg('Reconnecting to the 1v1 duel server...');
     });
 
     socket.on('versus:queued', () => {
@@ -129,6 +217,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     socket.on('versus:state', (nextState: VersusRoomState) => {
       setInQueue(false);
       setErrorMsg(null);
+      activeRoomCodeRef.current = nextState.roomCode;
       setRoomState(nextState);
     });
 
@@ -158,11 +247,12 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     });
 
     return () => {
+      activeRoomCodeRef.current = null;
       socket.emit('versus:leave');
       socket.disconnect();
       socketRef.current = null;
     };
-  }, []);
+  }, [initialRoomCode]);
 
   // Derive myPlayer & opponentPlayer
   const me = useMemo(
@@ -253,6 +343,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
       name: cleanDisplayName,
       skin: selectedSkin,
       buddy: selectedBuddy,
+      clientId: clientIdRef.current,
     });
   };
 
@@ -272,10 +363,13 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         skin: selectedSkin,
         buddy: selectedBuddy,
         totalRounds: selectedFormat,
+        clientId: clientIdRef.current,
       },
-      (res: { ok: boolean; error?: string }) => {
+      (res: { ok: boolean; roomCode?: string; error?: string }) => {
         if (res && !res.ok && res.error) {
           setErrorMsg(res.error);
+        } else if (res?.roomCode) {
+          activeRoomCodeRef.current = res.roomCode;
         }
       }
     );
@@ -284,11 +378,12 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   const handleJoinRoom = (e: React.FormEvent) => {
     e.preventDefault();
     if (!socketRef.current || !isConnected) return;
-    const code = joinCode.trim().toUpperCase();
+    const code = parseRoomCodeInput(joinCode);
     if (code.length < 4) {
       setErrorMsg('Enter a 5-character room code to join.');
       return;
     }
+    setJoinCode(code);
     setErrorMsg(null);
     soundEngine.playDiveStart();
     socketRef.current.emit(
@@ -298,11 +393,14 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         name: cleanDisplayName,
         skin: selectedSkin,
         buddy: selectedBuddy,
+        clientId: clientIdRef.current,
       },
-      (res: { ok: boolean; error?: string }) => {
+      (res: { ok: boolean; roomCode?: string; error?: string }) => {
         if (res && !res.ok && res.error) {
           setErrorMsg(res.error);
           soundEngine.playReject();
+        } else if (res?.roomCode) {
+          activeRoomCodeRef.current = res.roomCode;
         }
       }
     );
@@ -328,6 +426,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   };
 
   const handleLeaveRoomToLobby = () => {
+    activeRoomCodeRef.current = null;
     socketRef.current?.emit('versus:leave');
     setRoomState(null);
     setInQueue(false);
@@ -555,6 +654,13 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 </div>
               )}
 
+              {!isConnected && !errorMsg && (
+                <div className="mb-4 flex items-center justify-center gap-2 border border-[#244e6e] bg-[#071a2d]/90 px-3.5 py-2 font-mono text-xs text-[#8bb7cf]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#43e8ff]" />
+                  <span>Connecting to 1v1 arena...</span>
+                </div>
+              )}
+
               {/* Quick Match CTA */}
               {inQueue ? (
                 <div className="mb-5 border-2 border-[#43e8ff] bg-[#082036] p-4 text-center">
@@ -646,9 +752,8 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                     <input
                       type="text"
                       value={joinCode}
-                      maxLength={8}
                       onChange={(e) => {
-                        setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+                        setJoinCode(parseRoomCodeInput(e.target.value));
                         if (errorMsg) setErrorMsg(null);
                       }}
                       placeholder="E.G. K7M4P"
@@ -790,7 +895,11 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                           {p.isHost && <Crown className="h-3.5 w-3.5 shrink-0 text-[#facc15]" />}
                         </div>
                         <div className="mt-1 font-mono text-[10px] tracking-wider text-[#8bb7cf] uppercase">
-                          {isMe ? 'YOU · READY' : 'CHALLENGER · READY'}
+                          {!p.connected
+                            ? 'RECONNECTING...'
+                            : isMe
+                              ? 'YOU · READY'
+                              : 'CHALLENGER · READY'}
                         </div>
                       </div>
                     </div>

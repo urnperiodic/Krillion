@@ -1,12 +1,27 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import { getRandomFallbackPrompt } from '../src/data/prompts';
 
-const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
-const BACKUP_MODELS = [
+const PRIMARY_RACE_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
   'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
+const BACKUP_MODELS = [
+  'gemini-3.6-flash',
+  'gemma-4-26b-a4b-it',
+  'gemma-4-31b-it',
+] as const;
+
+const PROMPT_GEN_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    text: { type: Type.STRING },
+    hint: { type: Type.STRING },
+    samplePlankton: { type: Type.STRING },
+    sampleKrillion: { type: Type.STRING },
+  },
+  required: ['text', 'hint', 'samplePlankton', 'sampleKrillion'],
+};
 
 const VERCEL_TOPIC_SEEDS = [
   'kitchen tools and cookware',
@@ -37,6 +52,14 @@ const VERCEL_TOPIC_SEEDS = [
   'phobias, illusions, or cognitive biases',
   'world festivals and holidays',
   'types of pasta, noodles, or dumplings',
+  'yoga, ballet, or gymnastics moves',
+  'areas of law or vanished professions',
+  'famous castles, forts, or palaces',
+  'classic toys or playground games',
+  'candy, chocolate, or world confections',
+  'ways to preserve or cook food',
+  'breakfast dishes around the world',
+  'parts of a bicycle, car, or clock',
 ] as const;
 
 function getApiKey(): string | undefined {
@@ -96,20 +119,33 @@ async function callModelForJson(
   ai: GoogleGenAI,
   model: string,
   prompt: string,
-  timeoutMs: number,
-  useMinimalThinking: boolean
+  timeoutMs: number
 ): Promise<{ model: string; text: string; ms: number }> {
   const started = Date.now();
+  const isGemini4 = model.startsWith('gemini-4-');
+  const isGemini3 = model.startsWith('gemini-3');
+  const config: Record<string, unknown> = isGemini4
+    ? {
+        responseMimeType: 'application/json',
+        responseSchema: PROMPT_GEN_SCHEMA,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      }
+    : isGemini3
+      ? {
+          temperature: 1.0,
+          responseMimeType: 'application/json',
+          responseSchema: PROMPT_GEN_SCHEMA,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        }
+      : {
+          temperature: 1.0,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        };
+
   const request = ai.models.generateContent({
     model,
     contents: prompt,
-    config: {
-      temperature: 0.7,
-      maxOutputTokens: 240,
-      ...(useMinimalThinking
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-        : {}),
-    },
+    config,
   });
   const response = await withTimeout(request, timeoutMs, model);
   const raw = response.text ?? '';
@@ -121,30 +157,19 @@ async function callModelForJson(
 async function generateTextWithRace(ai: GoogleGenAI, prompt: string): Promise<string> {
   try {
     const winner = await Promise.any(
-      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 5000, false))
+      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 11000))
     );
     return winner.text;
   } catch (aggErr) {
     const errors = aggErr instanceof AggregateError ? aggErr.errors : [aggErr];
     const fatalAuth = errors.find((e) => isAuthFatalError(e));
-    if (fatalAuth) {
-      throw fatalAuth;
-    }
+    if (fatalAuth) throw fatalAuth;
   }
 
-  let lastErr: unknown;
-  for (const model of BACKUP_MODELS) {
-    try {
-      const result = await callModelForJson(ai, model, prompt, 4500, true);
-      return result.text;
-    } catch (err) {
-      lastErr = err;
-      if (isAuthFatalError(err)) {
-        throw err;
-      }
-    }
-  }
-  throw lastErr;
+  const winner = await Promise.any(
+    BACKUP_MODELS.map((model) => callModelForJson(ai, model, prompt, 25000))
+  );
+  return winner.text;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -191,16 +216,16 @@ export async function POST(request: Request): Promise<Response> {
 
     const seedA = VERCEL_TOPIC_SEEDS[Math.floor(Math.random() * VERCEL_TOPIC_SEEDS.length)];
     const seedB = VERCEL_TOPIC_SEEDS[Math.floor(Math.random() * VERCEL_TOPIC_SEEDS.length)];
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
 
     const rawText = await generateTextWithRace(
       ai,
       `Generate ONE fresh, fun, open-ended Krillion reverse-trivia prompt where players try to name the RAREST valid real-world answer.
 Draw loose inspiration from EITHER "${seedA}" OR "${seedB}" (ensure 25+ valid answers from obvious to obscure).
-Avoid these already-used prompts: ${excluded.slice(-24).join('; ')}.
-
-Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
-{"text": "Name a ...", "hint": "Short 3-6 word clarification", "samplePlankton": "Most obvious common answer", "sampleKrillion": "Ultra-rare valid answer"}`
+Avoid these already-used prompts: ${excluded.slice(-30).join('; ')}.`
     );
 
     const parsed = JSON.parse(extractJsonObject(rawText || '{}')) as {

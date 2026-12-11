@@ -25,6 +25,7 @@ import {
 import {
   getShuffledEndlessPrompts,
   getThemedPrompts,
+  markPromptSeen,
 } from './data/prompts';
 import type {
   CuratedPrompt,
@@ -131,6 +132,7 @@ export default function App() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const endlessFetchInFlightRef = useRef(false);
+  const aiInjectedSlotsRef = useRef<Set<number>>(new Set());
   const prevDepthRef = useRef(0);
 
   const bestDepthEver = Math.max(stats.bestEndlessDepth, stats.bestClassicDepth);
@@ -241,16 +243,32 @@ export default function App() {
     setStats((prev) => updateSelectedSkin(prev, skinId));
   }, []);
 
-  // Pre-fetch extra unique prompts so Endless Dive NEVER ends or stalls
+  // Pre-fetch fresh AI-crafted prompts & blend them into Endless Dive every 3 rounds (plus refill tail)
   const ensureEndlessPromptAhead = useCallback(
-    async (currentList: CuratedPrompt[], nextIdx: number) => {
-      if (nextIdx < currentList.length - 2) return;
+    async (currentList: CuratedPrompt[], nextIdx: number, allowAiMix = true) => {
+      const needsTailRefill = nextIdx >= currentList.length - 2;
+      const injectTargetIdx = nextIdx + 1;
+      const shouldInjectAi =
+        allowAiMix &&
+        !needsTailRefill &&
+        injectTargetIdx >= 2 &&
+        injectTargetIdx % 3 === 2 &&
+        !aiInjectedSlotsRef.current.has(injectTargetIdx) &&
+        !currentList[injectTargetIdx]?.id.startsWith('ai-');
+
+      if (!needsTailRefill && !shouldInjectAi) return;
       if (endlessFetchInFlightRef.current) return;
 
+      if (shouldInjectAi) {
+        aiInjectedSlotsRef.current.add(injectTargetIdx);
+      }
+
       endlessFetchInFlightRef.current = true;
-      setFetchingEndless(true);
+      if (needsTailRefill) setFetchingEndless(true);
       try {
-        const recentTexts = currentList.slice(-14).map((p) => p.text);
+        const recentTexts = currentList
+          .slice(Math.max(0, nextIdx - 12), Math.min(currentList.length, nextIdx + 6))
+          .map((p) => p.text);
         const res = await fetch('/api/endless-prompt', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -259,16 +277,35 @@ export default function App() {
         if (res.ok) {
           const generated = (await res.json()) as CuratedPrompt;
           if (generated && generated.text) {
-            setPrompts((prev) => [...prev, generated]);
+            setPrompts((prev) => {
+              const dup = prev.some(
+                (p) => p.text.trim().toLowerCase() === generated.text.trim().toLowerCase()
+              );
+              if (dup) return prev;
+              if (needsTailRefill) {
+                return [...prev, generated];
+              }
+              // Splice fresh AI prompt right ahead of the player so Endless Dive feels endlessly surprising
+              if (generated.id.startsWith('ai-') && injectTargetIdx <= prev.length) {
+                const copy = [...prev];
+                copy.splice(injectTargetIdx, 0, generated);
+                return copy;
+              }
+              return prev;
+            });
             return;
           }
         }
-        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
+        if (needsTailRefill) {
+          setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
+        }
       } catch {
-        setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
+        if (needsTailRefill) {
+          setPrompts((prev) => [...prev, ...getShuffledEndlessPrompts().slice(0, 12)]);
+        }
       } finally {
         endlessFetchInFlightRef.current = false;
-        setFetchingEndless(false);
+        if (needsTailRefill) setFetchingEndless(false);
       }
     },
     []
@@ -284,6 +321,7 @@ export default function App() {
       areaId?: OceanAreaId | null;
     }) => {
       soundEngine.playDiveStart();
+      aiInjectedSlotsRef.current.clear();
       setSubmitting(false);
       setMode(opts.nextMode);
       setModeLabel(opts.label);
@@ -370,7 +408,7 @@ export default function App() {
       const refill = getShuffledEndlessPrompts().slice(0, 14);
       setPrompts((prev) => [...prev, ...refill]);
     } else {
-      void ensureEndlessPromptAhead(prompts, nextIdx);
+      void ensureEndlessPromptAhead(prompts, nextIdx, !activePack);
     }
 
     soundEngine.playDiveStart();
@@ -381,7 +419,7 @@ export default function App() {
     setLatestOutcome(null);
     setTimeLeft(PROMPT_TIMER_SECONDS);
     setScreen('PLAYING');
-  }, [ensureEndlessPromptAhead, promptIndex, prompts]);
+  }, [activePack, ensureEndlessPromptAhead, promptIndex, prompts]);
 
   const commitRoundOutcome = useCallback(
     (outcome: RoundOutcome) => {
@@ -395,10 +433,17 @@ export default function App() {
         setPlungeTrigger((n) => n + 1);
       }
 
-      void ensureEndlessPromptAhead(prompts, promptIndex + 1);
+      void ensureEndlessPromptAhead(prompts, promptIndex + 1, !activePack);
     },
-    [ensureEndlessPromptAhead, outcomes, promptIndex, prompts]
+    [activePack, ensureEndlessPromptAhead, outcomes, promptIndex, prompts]
   );
+
+  // Mark every played curated prompt as seen so subsequent runs prioritize unseen prompts
+  useEffect(() => {
+    if (screen === 'PLAYING' && currentPrompt) {
+      markPromptSeen(currentPrompt.id);
+    }
+  }, [screen, currentPrompt]);
 
   useEffect(() => {
     if (screen === 'PLAYING') {
@@ -462,7 +507,7 @@ export default function App() {
     setRejectMsg(null);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 14000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 20000);
 
     try {
       const res = await fetch('/api/judge', {

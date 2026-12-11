@@ -1000,8 +1000,33 @@ export function fisherYatesShuffle<T>(items: readonly T[]): T[] {
 }
 
 const RECENT_PROMPT_HISTORY_KEY = 'krillion_recent_prompt_ids_v1';
-const MAX_RECENT_HISTORY = 50;
+const LAST_OPENING_PROMPT_KEY = 'krillion_last_opening_prompt_v1';
+const MAX_RECENT_HISTORY = 120;
 let memoryRecentIds: string[] = [];
+let memoryLastOpeningId: string | null = null;
+
+function getLastOpeningPromptId(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const val = window.localStorage.getItem(LAST_OPENING_PROMPT_KEY);
+      if (val) return val;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return memoryLastOpeningId;
+}
+
+function setLastOpeningPromptId(id: string): void {
+  memoryLastOpeningId = id;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(LAST_OPENING_PROMPT_KEY, id);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function getRecentPromptIds(): string[] {
   try {
@@ -1021,7 +1046,9 @@ function getRecentPromptIds(): string[] {
 }
 
 export function rememberPromptIds(ids: string[]): void {
-  const merged = [...getRecentPromptIds(), ...ids];
+  const cleanIds = ids.filter((id) => typeof id === 'string' && id.length > 0 && !id.startsWith('ai-'));
+  if (cleanIds.length === 0) return;
+  const merged = [...getRecentPromptIds(), ...cleanIds];
   const deduped: string[] = [];
   const seen = new Set<string>();
   for (let i = merged.length - 1; i >= 0; i--) {
@@ -1041,32 +1068,99 @@ export function rememberPromptIds(ids: string[]): void {
   }
 }
 
-/**
- * Truly randomized prompt ordering:
- * 1. Uses crypto-backed Fisher-Yates shuffle (zero sort-comparator bias).
- * 2. Deprioritizes prompts seen in recent runs so every dive feels genuinely fresh.
- * 3. Avoids clustering identical categories back-to-back where possible.
- */
-function pickRandomizedOrder(pool: CuratedPrompt[], extraExcludeIds: string[] = []): CuratedPrompt[] {
-  const recentSet = new Set<string>([...getRecentPromptIds(), ...extraExcludeIds]);
-  const fresh = fisherYatesShuffle(pool.filter((p) => !recentSet.has(p.id)));
-  const stale = fisherYatesShuffle(pool.filter((p) => recentSet.has(p.id)));
-  const combined = [...fresh, ...stale];
+export function markPromptSeen(id: string): void {
+  if (!id || id.startsWith('ai-')) return;
+  rememberPromptIds([id]);
+}
 
-  // Light anti-clumping pass: if two adjacent prompts share a category, swap with a later different category
-  for (let i = 1; i < combined.length - 1; i++) {
-    if (combined[i].category === combined[i - 1].category) {
-      const swapIdx = combined.findIndex(
-        (candidate, idx) => idx > i && candidate.category !== combined[i - 1].category
-      );
-      if (swapIdx !== -1 && swapIdx < i + 12) {
-        [combined[i], combined[swapIdx]] = [combined[swapIdx], combined[i]];
-      }
+/**
+ * Stratified category-interleaved crypto Fisher-Yates:
+ * Shuffles every category independently, then emits randomized category blocks
+ * while preventing identical categories from colliding at block boundaries.
+ */
+function stratifiedCategoryInterleave(pool: CuratedPrompt[]): CuratedPrompt[] {
+  if (pool.length <= 1) return [...pool];
+
+  const buckets = new Map<ThemePackId, CuratedPrompt[]>();
+  for (const item of pool) {
+    const list = buckets.get(item.category);
+    if (list) list.push(item);
+    else buckets.set(item.category, [item]);
+  }
+
+  for (const [cat, items] of buckets.entries()) {
+    buckets.set(cat, fisherYatesShuffle(items));
+  }
+
+  // If the entire pool belongs to a single category (e.g., a Themed Pack), a pure crypto shuffle is already optimal
+  if (buckets.size <= 1) {
+    return Array.from(buckets.values())[0] ?? [];
+  }
+
+  const result: CuratedPrompt[] = [];
+  while (true) {
+    const activeCats = Array.from(buckets.entries())
+      .filter(([, items]) => items.length > 0)
+      .map(([cat]) => cat);
+    if (activeCats.length === 0) break;
+
+    const order = fisherYatesShuffle(activeCats);
+    const prevCat = result.length > 0 ? result[result.length - 1].category : null;
+    if (prevCat && order.length > 1 && order[0] === prevCat) {
+      const swapIdx = 1 + Math.floor(cryptoRandomFloat() * (order.length - 1));
+      [order[0], order[swapIdx]] = [order[swapIdx], order[0]];
+    }
+
+    for (const cat of order) {
+      const nextItem = buckets.get(cat)?.pop();
+      if (nextItem) result.push(nextItem);
     }
   }
 
+  return result;
+}
+
+/**
+ * Truly randomized prompt ordering:
+ * 1. Tracks the last 120 seen prompts (75% of the 160-prompt vault) so fresh prompts always come first.
+ * 2. Uses stratified category-interleaved crypto Fisher-Yates so categories strictly rotate without patterns.
+ * 3. Guarantees consecutive dives never open with the same prompt.
+ */
+function pickRandomizedOrder(pool: CuratedPrompt[], extraExcludeIds: string[] = []): CuratedPrompt[] {
+  const recentSet = new Set<string>([...getRecentPromptIds(), ...extraExcludeIds]);
+  const fresh = stratifiedCategoryInterleave(pool.filter((p) => !recentSet.has(p.id)));
+  const stale = stratifiedCategoryInterleave(pool.filter((p) => recentSet.has(p.id)));
+
+  // Avoid a same-category seam where fresh meets stale
+  if (fresh.length > 0 && stale.length > 1 && fresh[fresh.length - 1].category === stale[0].category) {
+    const altIdx = stale.findIndex((p, idx) => idx > 0 && p.category !== fresh[fresh.length - 1].category);
+    if (altIdx !== -1) {
+      [stale[0], stale[altIdx]] = [stale[altIdx], stale[0]];
+    }
+  }
+
+  const combined = [...fresh, ...stale];
+  const lastOpeningId = getLastOpeningPromptId();
+
+  if (combined.length > 1 && lastOpeningId && combined[0].id === lastOpeningId) {
+    const windowMax = Math.min(12, combined.length - 1);
+    const nextCat = combined[1]?.category;
+    let swapIdx = -1;
+    for (let i = 1; i <= windowMax; i++) {
+      if (combined[i].id !== lastOpeningId && combined[i].category !== nextCat) {
+        swapIdx = i;
+        break;
+      }
+    }
+    if (swapIdx === -1) {
+      swapIdx = 1 + Math.floor(cryptoRandomFloat() * windowMax);
+    }
+    [combined[0], combined[swapIdx]] = [combined[swapIdx], combined[0]];
+  }
+
   if (combined.length > 0) {
-    rememberPromptIds(combined.slice(0, Math.min(8, combined.length)).map((p) => p.id));
+    setLastOpeningPromptId(combined[0].id);
+    rememberPromptIds([combined[0].id]);
   }
   return combined;
 }

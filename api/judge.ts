@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import { findPromptById } from '../src/data/prompts';
 
 type RarityTierId =
@@ -77,12 +77,35 @@ const BUCKET_TO_TIER: Record<string, ValidTierId> = {
   rank120_plus: 'one_in_a_krillion',
 };
 
-const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
-const BACKUP_MODELS = [
-  'gemini-4-hydrogen',
+const PRIMARY_RACE_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
+const BACKUP_MODELS = [
+  'gemini-3.6-flash',
+  'gemma-4-26b-a4b-it',
+  'gemma-4-31b-it',
+] as const;
+
+const JUDGE_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    valid: { type: Type.BOOLEAN },
+    canonicalName: { type: Type.STRING },
+    estimatedRankBucket: {
+      type: Type.STRING,
+      enum: ['top3', 'cliche_trap', 'rank4_12', 'rank13_40', 'rank41_120', 'rank120_plus'],
+    },
+    estimatedSharePct: { type: Type.NUMBER },
+    tier: {
+      type: Type.STRING,
+      enum: ['plankton', 'too_clever', 'schooler', 'rare', 'deep_cut', 'one_in_a_krillion'],
+    },
+    reason: { type: Type.STRING },
+  },
+  required: ['valid', 'canonicalName', 'estimatedRankBucket', 'estimatedSharePct', 'tier', 'reason'],
+};
 
 const MAX_CACHE_ENTRIES = 1000;
 const judgeCache = new Map<string, JudgeResult>();
@@ -387,26 +410,27 @@ async function callModelForJson(
   ai: GoogleGenAI,
   model: string,
   prompt: string,
-  timeoutMs: number,
-  isGeminiBackup: boolean
+  timeoutMs: number
 ): Promise<{ model: string; text: string; ms: number }> {
   const started = Date.now();
   const isGemini4 = model.startsWith('gemini-4-');
+  const isGemini3 = model.startsWith('gemini-3');
   const config: Record<string, unknown> = isGemini4
     ? {
         responseMimeType: 'application/json',
+        responseSchema: JUDGE_RESPONSE_SCHEMA,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       }
-    : isGeminiBackup
+    : isGemini3
       ? {
           temperature: 0.1,
-          maxOutputTokens: 360,
           responseMimeType: 'application/json',
+          responseSchema: JUDGE_RESPONSE_SCHEMA,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         }
       : {
           temperature: 0.1,
-          maxOutputTokens: 360,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         };
 
   const request = ai.models.generateContent({
@@ -424,7 +448,7 @@ async function callModelForJson(
 async function generateTextWithRace(ai: GoogleGenAI, prompt: string): Promise<string> {
   try {
     const winner = await Promise.any(
-      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 5500, false))
+      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 11000))
     );
     return winner.text;
   } catch (aggErr) {
@@ -433,17 +457,10 @@ async function generateTextWithRace(ai: GoogleGenAI, prompt: string): Promise<st
     if (fatalAuth) throw fatalAuth;
   }
 
-  let lastErr: unknown;
-  for (const model of BACKUP_MODELS) {
-    try {
-      const result = await callModelForJson(ai, model, prompt, 5000, true);
-      return result.text;
-    } catch (err) {
-      lastErr = err;
-      if (isAuthFatalError(err)) throw err;
-    }
-  }
-  throw lastErr;
+  const winner = await Promise.any(
+    BACKUP_MODELS.map((model) => callModelForJson(ai, model, prompt, 25000))
+  );
+  return winner.text;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -501,7 +518,6 @@ export async function POST(request: Request): Promise<Response> {
       return jsonResponse({ error: 'Keep your answer short and specific.' }, 400);
     }
 
-    // 1. Instant 0ms calibrated lookup across all 160 curated prompts
     if (cleanPromptId) {
       const bankHit = lookupInCuratedBank(cleanPromptId, trimmed);
       if (bankHit) {
@@ -509,7 +525,6 @@ export async function POST(request: Request): Promise<Response> {
       }
     }
 
-    // 2. Cache check
     const cacheKey = `${cleanPromptId ?? cleanPromptText}::${stripLeadingArticle(normalizeAnswer(trimmed))}`;
     const cached = judgeCache.get(cacheKey);
     if (cached) {
@@ -557,8 +572,6 @@ ${anchorBlock}
 Prompt: "${cleanPromptText}"${cleanPromptHint ? ` (Clarification: ${cleanPromptHint})` : ''}
 Player's answer: "${trimmed}"
 
-Respond with ONLY a raw JSON object (no markdown, no extra text) using this exact shape:
-{"valid": boolean, "canonicalName": string, "estimatedRankBucket": "top3"|"cliche_trap"|"rank4_12"|"rank13_40"|"rank41_120"|"rank120_plus", "estimatedSharePct": number, "tier": "plankton"|"too_clever"|"schooler"|"rare"|"deep_cut"|"one_in_a_krillion", "reason": string}
 Keep "reason" crisp, witty, specific to the answer, and under 16 words.`;
 
     const rawText = await generateTextWithRace(ai, fullPrompt);

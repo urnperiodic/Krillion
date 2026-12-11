@@ -6,7 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { Server as SocketIOServer, type Socket } from 'socket.io';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import { findPromptById, getRandomFallbackPrompt } from './src/data/prompts.ts';
 import { TIERS } from './src/data/ocean.ts';
 import type {
@@ -237,13 +237,47 @@ const VALID_AI_TIERS = new Set<Exclude<RarityTierId, 'missed'>>([
   'one_in_a_krillion',
 ]);
 
-const PRIMARY_RACE_MODELS = ['gemma-4-26b-a4b-it', 'gemma-4-31b-it'] as const;
-const BACKUP_MODELS = [
-  'gemini-4-hydrogen',
+const PRIMARY_RACE_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+const BACKUP_MODELS = [
+  'gemini-3.6-flash',
+  'gemma-4-26b-a4b-it',
+  'gemma-4-31b-it',
 ] as const;
 const JUDGE_MODEL = PRIMARY_RACE_MODELS.join(' + ');
+
+const JUDGE_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    valid: { type: Type.BOOLEAN },
+    canonicalName: { type: Type.STRING },
+    estimatedRankBucket: {
+      type: Type.STRING,
+      enum: ['top3', 'cliche_trap', 'rank4_12', 'rank13_40', 'rank41_120', 'rank120_plus'],
+    },
+    estimatedSharePct: { type: Type.NUMBER },
+    tier: {
+      type: Type.STRING,
+      enum: ['plankton', 'too_clever', 'schooler', 'rare', 'deep_cut', 'one_in_a_krillion'],
+    },
+    reason: { type: Type.STRING },
+  },
+  required: ['valid', 'canonicalName', 'estimatedRankBucket', 'estimatedSharePct', 'tier', 'reason'],
+};
+
+const PROMPT_GEN_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    text: { type: Type.STRING },
+    hint: { type: Type.STRING },
+    samplePlankton: { type: Type.STRING },
+    sampleKrillion: { type: Type.STRING },
+  },
+  required: ['text', 'hint', 'samplePlankton', 'sampleKrillion'],
+};
 
 function extractJsonObject(raw: string): string {
   const trimmed = raw.trim();
@@ -295,28 +329,27 @@ async function callModelForJson(
   model: string,
   prompt: string,
   timeoutMs: number,
-  isGeminiBackup: boolean,
-  temperature = 0.1
+  options: { temperature?: number; responseSchema?: Schema } = {}
 ): Promise<{ model: string; text: string; ms: number }> {
   const started = Date.now();
   const isGemini4 = model.startsWith('gemini-4-');
+  const isGemini3 = model.startsWith('gemini-3');
 
-  const config: Record<string, unknown> = isGemini4
-    ? {
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      }
-    : isGeminiBackup
-      ? {
-          temperature,
-          maxOutputTokens: 360,
-          responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        }
-      : {
-          temperature,
-          maxOutputTokens: 360,
-        };
+  const config: Record<string, unknown> = {};
+  if (isGemini4) {
+    config.responseMimeType = 'application/json';
+    if (options.responseSchema) config.responseSchema = options.responseSchema;
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  } else if (isGemini3) {
+    config.responseMimeType = 'application/json';
+    if (options.responseSchema) config.responseSchema = options.responseSchema;
+    if (typeof options.temperature === 'number') config.temperature = options.temperature;
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  } else {
+    // Gemma 4 models: minimal thinking cuts latency in half without truncating JSON
+    if (typeof options.temperature === 'number') config.temperature = options.temperature;
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
 
   const request = ai.models.generateContent({
     model,
@@ -331,14 +364,15 @@ async function callModelForJson(
   return { model, text: extracted, ms: Date.now() - started };
 }
 
-async function generateTextWithRetry(prompt: string, temperature = 0.1): Promise<string> {
+async function generateTextWithRetry(
+  prompt: string,
+  options: { temperature?: number; responseSchema?: Schema } = {}
+): Promise<string> {
   const ai = getAiClient();
-  // Stage 1: Race Gemma 4 26B and Gemma 4 31B concurrently — fastest valid JSON wins!
+  // Stage 1: Race Gemini 3.5 Flash-Lite and Gemini 4 Hydrogen concurrently — fastest valid JSON wins!
   try {
     const winner = await Promise.any(
-      PRIMARY_RACE_MODELS.map((model) =>
-        callModelForJson(ai, model, prompt, 5500, false, temperature)
-      )
+      PRIMARY_RACE_MODELS.map((model) => callModelForJson(ai, model, prompt, 11000, options))
     );
     console.log(`[Krillion AI] Race winner: ${winner.model} (${winner.ms}ms)`);
     return winner.text;
@@ -350,29 +384,28 @@ async function generateTextWithRetry(prompt: string, temperature = 0.1): Promise
       throw fatalAuth;
     }
     console.warn(
-      `[Krillion AI] Primary Gemma race failed (${errors
+      `[Krillion AI] Primary Gemini race failed (${errors
         .map((e) => (e instanceof Error ? e.message : String(e)))
-        .join(' | ')}). Failing over to backup models...`
+        .join(' | ')}). Failing over to Gemma backups...`
     );
   }
 
-  // Stage 2: Fast sequential fallback through Gemini 4 Hydrogen -> Gemini 3.5 Flash-Lite -> Gemini 3 Flash
-  let lastErr: unknown;
-  for (const model of BACKUP_MODELS) {
-    try {
-      const result = await callModelForJson(ai, model, prompt, 5000, true, temperature);
-      console.log(`[Krillion AI] Backup winner: ${result.model} (${result.ms}ms)`);
-      return result.text;
-    } catch (err) {
-      lastErr = err;
-      if (isAuthFatalError(err)) {
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Krillion AI] Backup ${model} failed: ${msg}`);
+  // Stage 2: Race Gemma 4 26B and Gemma 4 31B without token caps as resilient fallback
+  try {
+    const winner = await Promise.any(
+      BACKUP_MODELS.map((model) => callModelForJson(ai, model, prompt, 25000, options))
+    );
+    console.log(`[Krillion AI] Gemma backup winner: ${winner.model} (${winner.ms}ms)`);
+    return winner.text;
+  } catch (aggErr) {
+    const errors =
+      aggErr instanceof AggregateError ? aggErr.errors : [aggErr];
+    const fatalAuth = errors.find((e) => isAuthFatalError(e));
+    if (fatalAuth) {
+      throw fatalAuth;
     }
+    throw errors[0] ?? aggErr;
   }
-  throw lastErr;
 }
 
 const PROMPT_TOPIC_SEEDS = [
@@ -424,7 +457,53 @@ const PROMPT_TOPIC_SEEDS = [
   'volcanoes, caves, or waterfalls',
   'types of pasta, noodles, or dumplings',
   'spacecraft, telescopes, or satellites',
+  'yoga, ballet, or gymnastics moves',
+  'areas of law or vanished professions',
+  'famous castles, forts, or palaces',
+  'cities with subway systems',
+  'classic toys or playground games',
+  'candy, chocolate, or world confections',
+  'camera, audio, or watch brands',
+  'ways to preserve or cook food',
+  'marsupials, primates, or cetaceans',
+  'butterflies, moths, or spiders',
+  'carnivorous or aquatic plants',
+  'breakfast dishes around the world',
+  'famous treaties or ancient manuscripts',
+  'philosophers, explorers, or inventors',
+  'calendar months or timekeeping units',
+  'types of hats, bags, or pockets',
+  'things found in a courtroom or theater',
+  'animals with shells, horns, or tusks',
+  'things that glow, bounce, or spin',
+  'types of paper, ink, or printing',
+  'farming tools, barns, or crops',
+  'famous lighthouses, dams, or tunnels',
+  'types of storms, winds, or ocean currents',
+  'parts of a ship, stage, or book',
 ] as const;
+
+const PROMPT_STYLE_LENSES = [
+  'a crisp broad category with 40+ valid answers from everyday to obscure',
+  'a playful property constraint like "Name an animal that..." or "Name something that has..."',
+  'a world-culture or regional category spanning all continents',
+  'a hands-on everyday objects, tools, or parts category',
+  'a science, anatomy, astronomy, or nature-lover category',
+  'a history, geography, architecture, or landmarks category',
+  'a food, drink, craft, sport, or arts category',
+] as const;
+
+const MAX_GLOBAL_AI_HISTORY = 60;
+const globalRecentAiPrompts: string[] = [];
+
+function recordGlobalAiPrompt(text: string): void {
+  const clean = text.trim();
+  if (!clean) return;
+  globalRecentAiPrompts.push(clean);
+  if (globalRecentAiPrompts.length > MAX_GLOBAL_AI_HISTORY) {
+    globalRecentAiPrompts.shift();
+  }
+}
 
 function pickRandomSeeds(count: number): string[] {
   const chosen: string[] = [];
@@ -451,41 +530,42 @@ function curatedToVersusPrompt(p: ReturnType<typeof getRandomFallbackPrompt>): V
 }
 
 /**
- * Generates a fresh reverse-trivia prompt using the AI model race (Gemma 4 -> Gemini backups),
- * seeded with randomized topic inspirations so prompts stay surprising and varied.
- * Automatically falls back to a random unused prompt from our 100-prompt bank on any error.
+ * Generates a fresh reverse-trivia prompt using the fast Gemini race (with Gemma backup),
+ * seeded with randomized topic inspirations + prompt style lenses + global history dedup.
+ * Automatically falls back to a random unused prompt from our 160-prompt bank on any error.
  */
 async function generateMatchPromptWithFallback(
   excludeTexts: string[] = []
 ): Promise<VersusPromptPayload> {
+  const mergedExcludes = Array.from(new Set([...globalRecentAiPrompts, ...excludeTexts]));
+
   if (!getApiKey()) {
-    return curatedToVersusPrompt(getRandomFallbackPrompt(excludeTexts));
+    return curatedToVersusPrompt(getRandomFallbackPrompt(mergedExcludes));
   }
 
   try {
     const [seedA, seedB] = pickRandomSeeds(2);
-    const nonce = crypto.randomBytes(3).toString('hex');
-    const excludedSet = new Set(excludeTexts.map((t) => t.trim().toLowerCase()));
+    const styleLens = PROMPT_STYLE_LENSES[crypto.randomInt(0, PROMPT_STYLE_LENSES.length)];
+    const nonce = crypto.randomBytes(4).toString('hex');
+    const excludedSet = new Set(mergedExcludes.map((t) => t.trim().toLowerCase()));
     const avoidSnippet =
-      excludeTexts.length > 0
-        ? `Do NOT repeat or closely paraphrase any of these: ${excludeTexts.slice(-24).join('; ')}.`
+      mergedExcludes.length > 0
+        ? `Do NOT repeat or closely paraphrase any of these: ${mergedExcludes.slice(-30).join('; ')}.`
         : '';
 
     const rawText = await generateTextWithRetry(
-      `Generate ONE super fun, crisp, open-ended Krillion reverse-trivia prompt where players try to name the RAREST valid real-world answer (like "Name a spice", "Name a type of knot", "Name a nocturnal animal", "Name a bridge").
+      `Generate ONE fresh, clever, open-ended Krillion reverse-trivia prompt where players try to name the RAREST valid real-world answer.
+Style angle: ${styleLens}.
 Draw loose creative inspiration from EITHER "${seedA}" OR "${seedB}" (pick whichever makes the sharpest, most fun prompt with at least 25+ valid real-world answers ranging from obvious to obscure).
-Randomization seed: ${nonce}.
+Entropy nonce: ${nonce}.
 ${avoidSnippet}
 
 Rules:
-- Start "text" with "Name a " or "Name an " (4 to 9 words max, crystal clear, objective facts only — no subjective opinions).
+- Start "text" with "Name a " or "Name an " (4 to 10 words max, crystal clear, objective facts only — no subjective opinions).
 - "hint": short 3 to 7 word clarification.
 - "samplePlankton": most obvious answer.
-- "sampleKrillion": genuinely rare, valid answer.
-
-Respond with ONLY a raw JSON object (no markdown, no extra text):
-{"text": "Name a ...", "hint": "...", "samplePlankton": "...", "sampleKrillion": "..."}`,
-      0.92
+- "sampleKrillion": genuinely rare, valid answer.`,
+      { temperature: 1.0, responseSchema: PROMPT_GEN_SCHEMA }
     );
 
     const parsed = JSON.parse(extractJsonObject(rawText || '{}')) as {
@@ -514,6 +594,7 @@ Respond with ONLY a raw JSON object (no markdown, no extra text):
       text.length <= 110 &&
       !excludedSet.has(text.toLowerCase())
     ) {
+      recordGlobalAiPrompt(text);
       return {
         id: `ai-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
         text,
@@ -530,7 +611,7 @@ Respond with ONLY a raw JSON object (no markdown, no extra text):
     console.warn(`[Krillion Prompt] AI prompt generation failed (${msg}), falling back to curated bank.`);
   }
 
-  return curatedToVersusPrompt(getRandomFallbackPrompt(excludeTexts));
+  return curatedToVersusPrompt(getRandomFallbackPrompt(mergedExcludes));
 }
 
 interface JudgeAnchors {
@@ -705,7 +786,10 @@ Respond with ONLY a raw JSON object (no markdown, no extra text) using this exac
 {"valid": boolean, "canonicalName": string, "estimatedRankBucket": "top3"|"cliche_trap"|"rank4_12"|"rank13_40"|"rank41_120"|"rank120_plus", "estimatedSharePct": number, "tier": "plankton"|"too_clever"|"schooler"|"rare"|"deep_cut"|"one_in_a_krillion", "reason": string}
 Keep "reason" crisp, witty, specific to the answer, and under 16 words.`;
 
-  const rawText = await generateTextWithRetry(fullPrompt, 0.1);
+  const rawText = await generateTextWithRetry(fullPrompt, {
+    temperature: 0.1,
+    responseSchema: JUDGE_RESPONSE_SCHEMA,
+  });
   const text = extractJsonObject(rawText);
   const parsed = JSON.parse(text) as {
     valid: boolean;
@@ -889,6 +973,8 @@ async function startServer() {
   // ==================== SOCKET.IO 1v1 VERSUS ENGINE ====================
   const io = new SocketIOServer(httpServer, {
     path: '/socket.io',
+    pingTimeout: 30_000,
+    pingInterval: 15_000,
     cors: {
       origin: true,
       methods: ['GET', 'POST'],
@@ -917,9 +1003,11 @@ async function startServer() {
   const VERSUS_ROUND_MS = 25_000;
   const VERSUS_REVEAL_AUTO_MS = 9_000;
   const VERSUS_ENDLESS_REVEAL_MS = 14_000;
+  const DISCONNECT_GRACE_MS = 60_000;
 
   interface InternalPlayer {
     socketId: string;
+    clientId: string;
     name: string;
     skin: KrillSkinId;
     buddy: DiveBuddyId;
@@ -930,6 +1018,7 @@ async function startServer() {
     wantsRematch: boolean;
     connected: boolean;
     isHost: boolean;
+    disconnectTimer?: ReturnType<typeof setTimeout>;
   }
 
   interface InternalRoom {
@@ -957,6 +1046,7 @@ async function startServer() {
 
   interface QueuedDiver {
     socketId: string;
+    clientId: string;
     name: string;
     skin: KrillSkinId;
     buddy: DiveBuddyId;
@@ -971,6 +1061,14 @@ async function startServer() {
     if (typeof raw !== 'string') return 'Deep Diver';
     const cleaned = raw.replace(/[^\w\s-]/g, '').trim().slice(0, 18);
     return cleaned.length > 0 ? cleaned : 'Deep Diver';
+  }
+
+  function sanitizeClientId(raw: unknown, fallbackSocketId: string): string {
+    if (typeof raw === 'string') {
+      const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      if (cleaned.length >= 6) return cleaned;
+    }
+    return `sock_${fallbackSocketId}`;
   }
 
   function sanitizeSkin(raw: unknown): KrillSkinId {
@@ -992,7 +1090,12 @@ async function startServer() {
 
   function sanitizeRoomCode(raw: unknown): string {
     if (typeof raw !== 'string') return '';
-    return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    const trimmed = raw.trim();
+    const urlMatch = trimmed.match(/[?&]room=([A-Za-z0-9]{4,8})/i);
+    if (urlMatch) {
+      return urlMatch[1].toUpperCase();
+    }
+    return trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
   }
 
   function generateRoomCode(): string {
@@ -1007,6 +1110,13 @@ async function startServer() {
     return crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 5);
   }
 
+  function clearPlayerDisconnectTimer(player: InternalPlayer): void {
+    if (player.disconnectTimer) {
+      clearTimeout(player.disconnectTimer);
+      player.disconnectTimer = undefined;
+    }
+  }
+
   function clearRoomTimers(room: InternalRoom): void {
     if (room.roundTimer) {
       clearTimeout(room.roundTimer);
@@ -1015,6 +1125,13 @@ async function startServer() {
     if (room.revealTimer) {
       clearTimeout(room.revealTimer);
       room.revealTimer = undefined;
+    }
+  }
+
+  function clearAllRoomAndPlayerTimers(room: InternalRoom): void {
+    clearRoomTimers(room);
+    for (const p of room.players.values()) {
+      clearPlayerDisconnectTimer(p);
     }
   }
 
@@ -1053,6 +1170,76 @@ async function startServer() {
   function broadcastRoomState(room: InternalRoom): void {
     room.lastActivityAt = Date.now();
     io.to(room.roomCode).emit('versus:state', serializeRoom(room));
+  }
+
+  function migrateRoundRecordSocketId(
+    record: VersusRoundRecord,
+    oldSocketId: string,
+    newSocketId: string
+  ): void {
+    if (record.results[oldSocketId]) {
+      record.results[newSocketId] = {
+        ...record.results[oldSocketId],
+        socketId: newSocketId,
+      };
+      delete record.results[oldSocketId];
+    }
+    if (record.winnerSocketId === oldSocketId) {
+      record.winnerSocketId = newSocketId;
+    }
+  }
+
+  function reattachPlayerToRoom(
+    room: InternalRoom,
+    player: InternalPlayer,
+    newSocket: Socket
+  ): void {
+    clearPlayerDisconnectTimer(player);
+    const oldSocketId = player.socketId;
+
+    if (oldSocketId !== newSocket.id) {
+      socketToRoom.delete(oldSocketId);
+      io.sockets.sockets.get(oldSocketId)?.leave(room.roomCode);
+
+      room.players.delete(oldSocketId);
+      player.socketId = newSocket.id;
+      room.players.set(newSocket.id, player);
+
+      if (room.submittingSockets.has(oldSocketId)) {
+        room.submittingSockets.delete(oldSocketId);
+      }
+
+      const pending = room.pendingSubmissions.get(oldSocketId);
+      if (pending) {
+        room.pendingSubmissions.delete(oldSocketId);
+        room.pendingSubmissions.set(newSocket.id, {
+          ...pending,
+          socketId: newSocket.id,
+        });
+      }
+
+      if (room.lastRound) {
+        migrateRoundRecordSocketId(room.lastRound, oldSocketId, newSocket.id);
+      }
+      for (const rec of room.history) {
+        if (rec !== room.lastRound) {
+          migrateRoundRecordSocketId(rec, oldSocketId, newSocket.id);
+        }
+      }
+      if (room.winnerSocketId === oldSocketId) {
+        room.winnerSocketId = newSocket.id;
+      }
+    }
+
+    player.connected = true;
+    socketToRoom.set(newSocket.id, room.roomCode);
+    newSocket.join(room.roomCode);
+
+    if (room.notice && room.notice.includes('lost signal')) {
+      room.notice = undefined;
+    }
+
+    broadcastRoomState(room);
   }
 
   function computeMatchWinner(room: InternalRoom): string | 'tie' | null {
@@ -1255,21 +1442,22 @@ async function startServer() {
     }
   }
 
-  function removePlayerFromCurrentRoom(socket: Socket): void {
-    removeFromQueue(socket.id);
-    const code = socketToRoom.get(socket.id);
-    if (!code) return;
-    socketToRoom.delete(socket.id);
-    socket.leave(code);
+  function evictPlayerFromRoom(code: string, targetSocketId: string): void {
+    socketToRoom.delete(targetSocketId);
+    io.sockets.sockets.get(targetSocketId)?.leave(code);
 
     const room = versusRooms.get(code);
     if (!room) return;
 
-    const leaving = room.players.get(socket.id);
-    room.players.delete(socket.id);
+    const leaving = room.players.get(targetSocketId);
+    if (!leaving) return;
+
+    clearPlayerDisconnectTimer(leaving);
+    room.players.delete(targetSocketId);
+    room.submittingSockets.delete(targetSocketId);
 
     if (room.players.size === 0) {
-      clearRoomTimers(room);
+      clearAllRoomAndPlayerTimers(room);
       versusRooms.delete(code);
       return;
     }
@@ -1280,7 +1468,7 @@ async function startServer() {
     }
 
     if (room.phase === 'LOBBY') {
-      room.notice = `${leaving?.name ?? 'Opponent'} left the lobby.`;
+      room.notice = `${leaving.name} left the lobby.`;
       broadcastRoomState(room);
     } else {
       clearRoomTimers(room);
@@ -1289,9 +1477,16 @@ async function startServer() {
       room.roundEndsAt = null;
       room.revealAutoAdvanceAt = null;
       room.winnerSocketId = remaining?.socketId ?? null;
-      room.notice = `${leaving?.name ?? 'Opponent'} surfaced early — you win by default!`;
+      room.notice = `${leaving.name} surfaced early — you win by default!`;
       broadcastRoomState(room);
     }
+  }
+
+  function removePlayerFromCurrentRoom(socket: Socket): void {
+    removeFromQueue(socket.id);
+    const code = socketToRoom.get(socket.id);
+    if (!code) return;
+    evictPlayerFromRoom(code, socket.id);
   }
 
   // Sweep abandoned rooms every 60s
@@ -1299,7 +1494,7 @@ async function startServer() {
     const now = Date.now();
     for (const [code, room] of versusRooms.entries()) {
       if (room.players.size === 0 || now - room.lastActivityAt > 30 * 60_000) {
-        clearRoomTimers(room);
+        clearAllRoomAndPlayerTimers(room);
         versusRooms.delete(code);
       }
     }
@@ -1310,7 +1505,13 @@ async function startServer() {
     socket.on(
       'versus:create',
       (
-        payload: { name?: unknown; skin?: unknown; buddy?: unknown; totalRounds?: unknown } = {},
+        payload: {
+          name?: unknown;
+          skin?: unknown;
+          buddy?: unknown;
+          totalRounds?: unknown;
+          clientId?: unknown;
+        } = {},
         ack?: (res: { ok: boolean; roomCode?: string; error?: string }) => void
       ) => {
         removePlayerFromCurrentRoom(socket);
@@ -1320,8 +1521,10 @@ async function startServer() {
         }
 
         const roomCode = generateRoomCode();
+        const clientId = sanitizeClientId(payload.clientId, socket.id);
         const player: InternalPlayer = {
           socketId: socket.id,
+          clientId,
           name: sanitizeName(payload.name),
           skin: sanitizeSkin(payload.skin),
           buddy: sanitizeBuddy(payload.buddy),
@@ -1366,10 +1569,15 @@ async function startServer() {
     socket.on(
       'versus:join',
       (
-        payload: { roomCode?: unknown; name?: unknown; skin?: unknown; buddy?: unknown } = {},
-        ack?: (res: { ok: boolean; error?: string }) => void
+        payload: {
+          roomCode?: unknown;
+          name?: unknown;
+          skin?: unknown;
+          buddy?: unknown;
+          clientId?: unknown;
+        } = {},
+        ack?: (res: { ok: boolean; roomCode?: string; error?: string }) => void
       ) => {
-        removePlayerFromCurrentRoom(socket);
         const code = sanitizeRoomCode(payload.roomCode);
         if (code.length < 4) {
           ack?.({ ok: false, error: 'Enter a valid 5-character room code.' });
@@ -1378,9 +1586,35 @@ async function startServer() {
 
         const room = versusRooms.get(code);
         if (!room) {
-          ack?.({ ok: false, error: `Room "${code}" was not found.` });
+          ack?.({
+            ok: false,
+            error: `Room "${code}" was not found. Ask your friend to double-check the code or create a fresh room.`,
+          });
           return;
         }
+
+        const clientId = sanitizeClientId(payload.clientId, socket.id);
+
+        // If this same diver is already in this room (e.g. reconnecting or re-clicking invite link), reattach cleanly
+        const existingInRoom = Array.from(room.players.values()).find(
+          (p) => p.clientId === clientId
+        );
+        if (existingInRoom) {
+          if (socketToRoom.get(socket.id) && socketToRoom.get(socket.id) !== code) {
+            removePlayerFromCurrentRoom(socket);
+          }
+          if (room.phase === 'LOBBY') {
+            existingInRoom.name = sanitizeName(payload.name);
+            existingInRoom.skin = sanitizeSkin(payload.skin);
+            existingInRoom.buddy = sanitizeBuddy(payload.buddy);
+          }
+          reattachPlayerToRoom(room, existingInRoom, socket);
+          ack?.({ ok: true, roomCode: code });
+          return;
+        }
+
+        removePlayerFromCurrentRoom(socket);
+
         if (room.phase !== 'LOBBY') {
           ack?.({ ok: false, error: 'That duel is already underway!' });
           return;
@@ -1392,6 +1626,7 @@ async function startServer() {
 
         const player: InternalPlayer = {
           socketId: socket.id,
+          clientId,
           name: sanitizeName(payload.name),
           skin: sanitizeSkin(payload.skin),
           buddy: sanitizeBuddy(payload.buddy),
@@ -1410,18 +1645,46 @@ async function startServer() {
         socketToRoom.set(socket.id, code);
         socket.join(code);
 
-        ack?.({ ok: true });
+        ack?.({ ok: true, roomCode: code });
         broadcastRoomState(room);
       }
     );
 
     socket.on(
+      'versus:rejoin',
+      (
+        payload: { roomCode?: unknown; clientId?: unknown } = {},
+        ack?: (res: { ok: boolean; error?: string }) => void
+      ) => {
+        const code = sanitizeRoomCode(payload.roomCode);
+        const clientId = sanitizeClientId(payload.clientId, socket.id);
+        const room = versusRooms.get(code);
+        if (!room) {
+          ack?.({ ok: false, error: 'That room has closed.' });
+          return;
+        }
+        const existing = Array.from(room.players.values()).find((p) => p.clientId === clientId);
+        if (!existing) {
+          ack?.({ ok: false, error: 'Session not found in that room.' });
+          return;
+        }
+        if (socketToRoom.get(socket.id) && socketToRoom.get(socket.id) !== code) {
+          removePlayerFromCurrentRoom(socket);
+        }
+        reattachPlayerToRoom(room, existing, socket);
+        ack?.({ ok: true });
+      }
+    );
+
+    socket.on(
       'versus:quickmatch',
-      (payload: { name?: unknown; skin?: unknown; buddy?: unknown } = {}) => {
+      (payload: { name?: unknown; skin?: unknown; buddy?: unknown; clientId?: unknown } = {}) => {
         removePlayerFromCurrentRoom(socket);
 
+        const clientId = sanitizeClientId(payload.clientId, socket.id);
         const diver: QueuedDiver = {
           socketId: socket.id,
+          clientId,
           name: sanitizeName(payload.name),
           skin: sanitizeSkin(payload.skin),
           buddy: sanitizeBuddy(payload.buddy),
@@ -1432,7 +1695,12 @@ async function startServer() {
         while (quickMatchQueue.length > 0) {
           const opponent = quickMatchQueue.shift()!;
           const opponentSocket = io.sockets.sockets.get(opponent.socketId);
-          if (!opponentSocket || !opponentSocket.connected || opponent.socketId === socket.id) {
+          if (
+            !opponentSocket ||
+            !opponentSocket.connected ||
+            opponent.socketId === socket.id ||
+            opponent.clientId === clientId
+          ) {
             continue;
           }
 
@@ -1440,6 +1708,7 @@ async function startServer() {
           const roomCode = generateRoomCode();
           const p1: InternalPlayer = {
             socketId: opponent.socketId,
+            clientId: opponent.clientId,
             name: opponent.name,
             skin: opponent.skin,
             buddy: opponent.buddy,
@@ -1453,6 +1722,7 @@ async function startServer() {
           };
           const p2: InternalPlayer = {
             socketId: diver.socketId,
+            clientId: diver.clientId,
             name: diver.name,
             skin: diver.skin,
             buddy: diver.buddy,
@@ -1530,6 +1800,13 @@ async function startServer() {
         socket.emit('versus:error', { message: 'Wait for a second diver to join first.' });
         return;
       }
+      const allConnected = Array.from(room.players.values()).every((p) => p.connected);
+      if (!allConnected) {
+        socket.emit('versus:error', {
+          message: 'Waiting for opponent to finish reconnecting...',
+        });
+        return;
+      }
       void launchNextRound(room);
     });
 
@@ -1563,16 +1840,23 @@ async function startServer() {
         // Ensure round is still active
         if (room.phase !== 'PLAYING' || room.roundNumber !== activeRound) return;
 
+        // Player might have reconnected with a new socketId while AI was judging
+        const livePlayer = Array.from(room.players.values()).find(
+          (p) => p.clientId === player.clientId
+        );
+        if (!livePlayer) return;
+        const liveSocket = io.sockets.sockets.get(livePlayer.socketId) ?? socket;
+
         if (!result.valid) {
-          socket.emit('versus:rejected', {
+          liveSocket.emit('versus:rejected', {
             reason: result.reason || "Doesn't fit the prompt — try another!",
           });
           return;
         }
 
         const entry: VersusRoundPlayerResult = {
-          socketId: player.socketId,
-          name: player.name,
+          socketId: livePlayer.socketId,
+          name: livePlayer.name,
           answer: rawAnswer,
           canonicalName: result.canonicalName,
           tier: result.tier,
@@ -1582,10 +1866,10 @@ async function startServer() {
           reason: result.reason,
         };
 
-        room.pendingSubmissions.set(player.socketId, entry);
-        player.lockedIn = true;
+        room.pendingSubmissions.set(livePlayer.socketId, entry);
+        livePlayer.lockedIn = true;
 
-        socket.emit('versus:locked', {
+        liveSocket.emit('versus:locked', {
           answer: rawAnswer,
           canonicalName: result.canonicalName,
         });
@@ -1670,7 +1954,43 @@ async function startServer() {
     });
 
     socket.on('disconnect', () => {
-      removePlayerFromCurrentRoom(socket);
+      removeFromQueue(socket.id);
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+
+      const room = versusRooms.get(code);
+      if (!room) {
+        socketToRoom.delete(socket.id);
+        return;
+      }
+
+      const player = room.players.get(socket.id);
+      if (!player) {
+        socketToRoom.delete(socket.id);
+        return;
+      }
+
+      // Keep the room and diver slot alive for 60s so tab/app switching to share a code doesn't destroy the room
+      player.connected = false;
+      if (room.phase !== 'LOBBY' && room.phase !== 'MATCH_OVER') {
+        room.notice = `${player.name} briefly lost signal — waiting for reconnect...`;
+      }
+      broadcastRoomState(room);
+
+      clearPlayerDisconnectTimer(player);
+      const disconnectedSocketId = socket.id;
+      const disconnectedClientId = player.clientId;
+      player.disconnectTimer = setTimeout(() => {
+        const liveRoom = versusRooms.get(code);
+        if (!liveRoom) return;
+        const livePlayer = Array.from(liveRoom.players.values()).find(
+          (p) => p.clientId === disconnectedClientId
+        );
+        if (!livePlayer || livePlayer.connected || livePlayer.socketId !== disconnectedSocketId) {
+          return;
+        }
+        evictPlayerFromRoom(code, disconnectedSocketId);
+      }, DISCONNECT_GRACE_MS);
     });
   });
 
