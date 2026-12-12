@@ -1,0 +1,236 @@
+{
+  "entities": {
+    "VersusRoom": {
+      "title": "VersusRoom",
+      "description": "Real-time 1v1 Krillion duel room synchronized via Firestore for static and serverless hosting.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]{4,8}$",
+          "description": "Unique uppercase room code used to join a 1v1 duel."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the room creator (immutable)."
+        },
+        "guestUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the second diver once joined, or empty string while open."
+        },
+        "isPublicQueue": {
+          "type": "boolean",
+          "description": "True for Quick Match rooms discoverable in open lobby queries; false for private room-code rooms."
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["LOBBY", "GENERATING", "PLAYING", "ROUND_REVEAL", "MATCH_OVER"],
+          "description": "Current authoritative phase of the 1v1 duel."
+        },
+        "totalRounds": {
+          "type": "number",
+          "enum": [0, 5, 7],
+          "description": "Match length (0 for endless, 5 or 7 rounds)."
+        },
+        "roundNumber": {
+          "type": "number",
+          "description": "Current 1-indexed round number (0 in lobby)."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Display callsign of the host diver (no PII)."
+        },
+        "hostSkin": {
+          "type": "string",
+          "enum": ["classic_coral", "biolum_cyan", "golden_shrimp", "royal_violet", "ghost_albino"]
+        },
+        "hostBuddy": {
+          "type": "string",
+          "enum": ["krill", "pufferfish", "moon_jelly", "giant_squid", "dumbo_octopus", "anglerfish", "coelacanth", "leviathan"]
+        },
+        "hostScore": {
+          "type": "number"
+        },
+        "hostDepth": {
+          "type": "number"
+        },
+        "hostLockedIn": {
+          "type": "boolean"
+        },
+        "hostReady": {
+          "type": "boolean"
+        },
+        "guestName": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "guestSkin": {
+          "type": "string",
+          "enum": ["classic_coral", "biolum_cyan", "golden_shrimp", "royal_violet", "ghost_albino"]
+        },
+        "guestBuddy": {
+          "type": "string",
+          "enum": ["krill", "pufferfish", "moon_jelly", "giant_squid", "dumbo_octopus", "anglerfish", "coelacanth", "leviathan"]
+        },
+        "guestScore": {
+          "type": "number"
+        },
+        "guestDepth": {
+          "type": "number"
+        },
+        "guestLockedIn": {
+          "type": "boolean"
+        },
+        "guestReady": {
+          "type": "boolean"
+        },
+        "currentPrompt": {
+          "type": "object",
+          "description": "Active round prompt payload or null."
+        },
+        "roundEndsAt": {
+          "type": "number",
+          "description": "Epoch millisecond deadline for active round or 0 when inactive."
+        },
+        "revealAutoAdvanceAt": {
+          "type": "number",
+          "description": "Epoch millisecond auto-advance time during reveal or 0 when inactive."
+        },
+        "hostSubmission": {
+          "type": "object",
+          "description": "Evaluated submission from host for the active round or null."
+        },
+        "guestSubmission": {
+          "type": "object",
+          "description": "Evaluated submission from guest for the active round or null."
+        },
+        "lastRound": {
+          "type": "object",
+          "description": "Summary of the most recently completed round or null."
+        },
+        "winnerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Winning diver UID, 'tie', or empty string while match is active."
+        },
+        "opponentLeft": {
+          "type": "boolean"
+        },
+        "notice": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "guestUid",
+        "isPublicQueue",
+        "phase",
+        "totalRounds",
+        "roundNumber",
+        "hostName",
+        "hostSkin",
+        "hostBuddy",
+        "hostScore",
+        "hostDepth",
+        "hostLockedIn",
+        "hostReady",
+        "guestName",
+        "guestSkin",
+        "guestBuddy",
+        "guestScore",
+        "guestDepth",
+        "guestLockedIn",
+        "guestReady",
+        "currentPrompt",
+        "roundEndsAt",
+        "revealAutoAdvanceAt",
+        "hostSubmission",
+        "guestSubmission",
+        "lastRound",
+        "winnerUid",
+        "opponentLeft",
+        "notice",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VersusRound": {
+      "title": "VersusRound",
+      "description": "Immutable completed round record stored under a versusRooms/{roomCode}/rounds subcollection.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]{4,8}$"
+        },
+        "roundNumber": {
+          "type": "number"
+        },
+        "prompt": {
+          "type": "object"
+        },
+        "hostResult": {
+          "type": "object"
+        },
+        "guestResult": {
+          "type": "object"
+        },
+        "winnerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sameAnswerClash": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "roundNumber",
+        "prompt",
+        "hostResult",
+        "guestResult",
+        "winnerUid",
+        "sameAnswerClash",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/versusRooms/{roomCode}": {
+      "schema": {
+        "$ref": "#/entities/VersusRoom"
+      },
+      "description": "Active and completed 1v1 duel rooms keyed by uppercase room code."
+    },
+    "/versusRooms/{roomCode}/rounds/{roundId}": {
+      "schema": {
+        "$ref": "#/entities/VersusRound"
+      },
+      "description": "Immutable per-round duel results gated by parent room participation."
+    }
+  }
+}

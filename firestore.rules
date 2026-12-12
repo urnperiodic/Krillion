@@ -1,0 +1,398 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL HARDENED PRIMITIVES ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 8 && code.matches('^[A-Z0-9]{4,8}$');
+    }
+
+    function isValidSkin(skin) {
+      return skin is string && skin in ['classic_coral', 'biolum_cyan', 'golden_shrimp', 'royal_violet', 'ghost_albino'];
+    }
+
+    function isValidBuddy(buddy) {
+      return buddy is string && buddy in ['krill', 'pufferfish', 'moon_jelly', 'giant_squid', 'dumbo_octopus', 'anglerfish', 'coelacanth', 'leviathan'];
+    }
+
+    function isValidTier(tier) {
+      return tier is string && tier in ['plankton', 'too_clever', 'schooler', 'rare', 'deep_cut', 'one_in_a_krillion', 'missed'];
+    }
+
+    function isValidPromptObj(p) {
+      return p == null || (
+        p is map &&
+        p.keys().hasAll(['id', 'text', 'hint', 'source', 'samplePlankton', 'sampleKrillion']) &&
+        p.keys().hasOnly(['id', 'text', 'hint', 'source', 'samplePlankton', 'sampleKrillion']) &&
+        p.id is string && p.id.size() >= 1 && p.id.size() <= 100 &&
+        p.text is string && p.text.size() >= 3 && p.text.size() <= 240 &&
+        p.hint is string && p.hint.size() <= 240 &&
+        p.source in ['ai', 'bank'] &&
+        p.samplePlankton is string && p.samplePlankton.size() <= 100 &&
+        p.sampleKrillion is string && p.sampleKrillion.size() <= 100
+      );
+    }
+
+    function isValidSubmissionObj(s) {
+      return s == null || (
+        s is map &&
+        s.keys().hasAll(['uid', 'name', 'answer', 'canonicalName', 'tier', 'points', 'meters', 'estimatedPercent', 'reason']) &&
+        s.keys().hasOnly(['uid', 'name', 'answer', 'canonicalName', 'tier', 'points', 'meters', 'estimatedPercent', 'reason']) &&
+        isValidId(s.uid) &&
+        s.name is string && s.name.size() >= 1 && s.name.size() <= 24 &&
+        s.answer is string && s.answer.size() <= 80 &&
+        s.canonicalName is string && s.canonicalName.size() <= 120 &&
+        isValidTier(s.tier) &&
+        s.points is int && s.points >= 0 && s.points <= 100 &&
+        s.meters is int && s.meters >= 0 && s.meters <= 1000 &&
+        s.estimatedPercent is string && s.estimatedPercent.size() <= 24 &&
+        s.reason is string && s.reason.size() <= 240
+      );
+    }
+
+    function isValidLastRoundObj(r) {
+      return r == null || (
+        r is map &&
+        r.keys().hasAll(['roundNumber', 'prompt', 'hostResult', 'guestResult', 'winnerUid', 'sameAnswerClash']) &&
+        r.keys().hasOnly(['roundNumber', 'prompt', 'hostResult', 'guestResult', 'winnerUid', 'sameAnswerClash']) &&
+        r.roundNumber is int && r.roundNumber >= 1 && r.roundNumber <= 500 &&
+        r.prompt != null && isValidPromptObj(r.prompt) &&
+        r.hostResult != null && isValidSubmissionObj(r.hostResult) &&
+        r.guestResult != null && isValidSubmissionObj(r.guestResult) &&
+        r.winnerUid is string && r.winnerUid.size() <= 128 &&
+        r.sameAnswerClash is bool
+      );
+    }
+
+    function isValidRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode', 'hostUid', 'guestUid', 'isPublicQueue', 'phase',
+          'totalRounds', 'roundNumber',
+          'hostName', 'hostSkin', 'hostBuddy', 'hostScore', 'hostDepth', 'hostLockedIn', 'hostReady',
+          'guestName', 'guestSkin', 'guestBuddy', 'guestScore', 'guestDepth', 'guestLockedIn', 'guestReady',
+          'currentPrompt', 'roundEndsAt', 'revealAutoAdvanceAt',
+          'hostSubmission', 'guestSubmission', 'lastRound',
+          'winnerUid', 'opponentLeft', 'notice', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomCode', 'hostUid', 'guestUid', 'isPublicQueue', 'phase',
+          'totalRounds', 'roundNumber',
+          'hostName', 'hostSkin', 'hostBuddy', 'hostScore', 'hostDepth', 'hostLockedIn', 'hostReady',
+          'guestName', 'guestSkin', 'guestBuddy', 'guestScore', 'guestDepth', 'guestLockedIn', 'guestReady',
+          'currentPrompt', 'roundEndsAt', 'revealAutoAdvanceAt',
+          'hostSubmission', 'guestSubmission', 'lastRound',
+          'winnerUid', 'opponentLeft', 'notice', 'createdAt', 'updatedAt'
+        ]) &&
+        data.roomCode == roomCode &&
+        isValidRoomCode(data.roomCode) &&
+        isValidId(data.hostUid) &&
+        (data.guestUid == '' || isValidId(data.guestUid)) &&
+        data.guestUid != data.hostUid &&
+        data.isPublicQueue is bool &&
+        data.phase in ['LOBBY', 'GENERATING', 'PLAYING', 'ROUND_REVEAL', 'MATCH_OVER'] &&
+        data.totalRounds in [0, 5, 7] &&
+        data.roundNumber is int && data.roundNumber >= 0 && data.roundNumber <= 500 &&
+        data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 24 &&
+        isValidSkin(data.hostSkin) &&
+        isValidBuddy(data.hostBuddy) &&
+        data.hostScore is int && data.hostScore >= 0 && data.hostScore <= 100000 &&
+        data.hostDepth is int && data.hostDepth >= 0 && data.hostDepth <= 1000000 &&
+        data.hostLockedIn is bool &&
+        data.hostReady is bool &&
+        data.guestName is string && data.guestName.size() <= 24 &&
+        isValidSkin(data.guestSkin) &&
+        isValidBuddy(data.guestBuddy) &&
+        data.guestScore is int && data.guestScore >= 0 && data.guestScore <= 100000 &&
+        data.guestDepth is int && data.guestDepth >= 0 && data.guestDepth <= 1000000 &&
+        data.guestLockedIn is bool &&
+        data.guestReady is bool &&
+        isValidPromptObj(data.currentPrompt) &&
+        data.roundEndsAt is int && data.roundEndsAt >= 0 &&
+        data.revealAutoAdvanceAt is int && data.revealAutoAdvanceAt >= 0 &&
+        isValidSubmissionObj(data.hostSubmission) &&
+        isValidSubmissionObj(data.guestSubmission) &&
+        isValidLastRoundObj(data.lastRound) &&
+        data.winnerUid is string && data.winnerUid.size() <= 128 &&
+        data.opponentLeft is bool &&
+        data.notice is string && data.notice.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRound(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode', 'roundNumber', 'prompt', 'hostResult', 'guestResult',
+          'winnerUid', 'sameAnswerClash', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomCode', 'roundNumber', 'prompt', 'hostResult', 'guestResult',
+          'winnerUid', 'sameAnswerClash', 'createdAt'
+        ]) &&
+        data.roomCode == roomCode &&
+        isValidRoomCode(data.roomCode) &&
+        data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 500 &&
+        data.prompt != null && isValidPromptObj(data.prompt) &&
+        data.hostResult != null && isValidSubmissionObj(data.hostResult) &&
+        data.guestResult != null && isValidSubmissionObj(data.guestResult) &&
+        data.winnerUid is string && data.winnerUid.size() <= 128 &&
+        data.sameAnswerClash is bool &&
+        data.createdAt == request.time;
+    }
+
+    function isRoomParticipant(roomData) {
+      return roomData.hostUid == request.auth.uid ||
+        (roomData.guestUid != '' && roomData.guestUid == request.auth.uid);
+    }
+
+    function roomImmutableFieldsUnchanged() {
+      return incoming().roomCode == existing().roomCode &&
+        incoming().hostUid == existing().hostUid &&
+        incoming().isPublicQueue == existing().isPublicQueue &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().guestUid == '' || incoming().guestUid == existing().guestUid);
+    }
+
+    // Strict Finite-State-Machine transitions for Host orchestration (prevents state shortcutting)
+    function isValidHostPhaseTransition() {
+      return (existing().phase == 'LOBBY' && incoming().phase == 'GENERATING' && incoming().roundNumber == 1) ||
+        (existing().phase == 'GENERATING' && incoming().phase == 'PLAYING' && incoming().currentPrompt != null && incoming().roundNumber == existing().roundNumber) ||
+        (existing().phase == 'PLAYING' && incoming().phase == 'ROUND_REVEAL' && incoming().lastRound != null && incoming().roundNumber == existing().roundNumber) ||
+        (existing().phase == 'ROUND_REVEAL' && incoming().phase == 'GENERATING' && incoming().roundNumber == existing().roundNumber + 1) ||
+        (existing().phase == 'ROUND_REVEAL' && incoming().phase == 'MATCH_OVER' && incoming().roundNumber == existing().roundNumber);
+    }
+
+    // Action 1: Second diver joins an open LOBBY room
+    function isGuestJoinAction() {
+      return existing().phase == 'LOBBY' &&
+        existing().guestUid == '' &&
+        existing().hostUid != request.auth.uid &&
+        incoming().guestUid == request.auth.uid &&
+        incoming().guestName.size() >= 1 &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestUid', 'guestName', 'guestSkin', 'guestBuddy', 'notice', 'opponentLeft', 'updatedAt'
+        ]);
+    }
+
+    // Action 2: Host changes lobby match format before start
+    function isHostSetFormatAction() {
+      return existing().phase == 'LOBBY' &&
+        existing().hostUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['totalRounds', 'updatedAt']);
+    }
+
+    // Action 3: Host transitions round phases following strict FSM order
+    function isHostOrchestrateAction() {
+      return existing().hostUid == request.auth.uid &&
+        existing().guestUid != '' &&
+        isValidHostPhaseTransition() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'phase', 'roundNumber', 'currentPrompt', 'roundEndsAt', 'revealAutoAdvanceAt',
+          'hostScore', 'hostDepth', 'hostLockedIn', 'hostReady', 'hostSubmission',
+          'guestScore', 'guestDepth', 'guestLockedIn', 'guestReady', 'guestSubmission',
+          'lastRound', 'winnerUid', 'notice', 'updatedAt'
+        ]);
+    }
+
+    // Action 4: Host submits/skips their answer during PLAYING
+    function isHostSubmitAction() {
+      return existing().phase == 'PLAYING' &&
+        existing().hostUid == request.auth.uid &&
+        existing().hostLockedIn == false &&
+        incoming().hostLockedIn == true &&
+        incoming().hostSubmission != null &&
+        incoming().hostSubmission.uid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'hostSubmission', 'hostLockedIn', 'updatedAt'
+        ]);
+    }
+
+    // Action 5: Guest submits/skips their answer during PLAYING
+    function isGuestSubmitAction() {
+      return existing().phase == 'PLAYING' &&
+        existing().guestUid == request.auth.uid &&
+        existing().guestLockedIn == false &&
+        incoming().guestLockedIn == true &&
+        incoming().guestSubmission != null &&
+        incoming().guestSubmission.uid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestSubmission', 'guestLockedIn', 'updatedAt'
+        ]);
+    }
+
+    // Action 6: Host marks ready for next round during ROUND_REVEAL
+    function isHostReadyAction() {
+      return existing().phase == 'ROUND_REVEAL' &&
+        existing().hostUid == request.auth.uid &&
+        incoming().hostReady == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['hostReady', 'updatedAt']);
+    }
+
+    // Action 7: Guest marks ready for next round during ROUND_REVEAL
+    function isGuestReadyAction() {
+      return existing().phase == 'ROUND_REVEAL' &&
+        existing().guestUid == request.auth.uid &&
+        incoming().guestReady == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['guestReady', 'updatedAt']);
+    }
+
+    // Action 8: Guest leaves an open LOBBY (clears guest slot cleanly)
+    function isGuestLeaveLobbyAction() {
+      return existing().phase == 'LOBBY' &&
+        existing().guestUid == request.auth.uid &&
+        incoming().guestUid == '' &&
+        incoming().guestName == '' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'guestUid', 'guestName', 'notice', 'updatedAt'
+        ]);
+    }
+
+    // Action 9: Either participant surfaces early during an active match -> awards forfeit win strictly to opponent
+    function isParticipantForfeitAction() {
+      return isRoomParticipant(existing()) &&
+        existing().phase in ['GENERATING', 'PLAYING', 'ROUND_REVEAL'] &&
+        incoming().phase == 'MATCH_OVER' &&
+        incoming().opponentLeft == true &&
+        incoming().winnerUid == (existing().hostUid == request.auth.uid ? existing().guestUid : existing().hostUid) &&
+        incoming().roundEndsAt == 0 &&
+        incoming().revealAutoAdvanceAt == 0 &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'phase', 'opponentLeft', 'winnerUid', 'notice', 'roundEndsAt', 'revealAutoAdvanceAt', 'updatedAt'
+        ]);
+    }
+
+    // Action 10: Either participant ends an Endless 1v1 match cleanly during ROUND_REVEAL -> terminal MATCH_OVER
+    function isEndEndlessAction() {
+      return isRoomParticipant(existing()) &&
+        existing().totalRounds == 0 &&
+        existing().phase == 'ROUND_REVEAL' &&
+        existing().roundNumber >= 1 &&
+        incoming().phase == 'MATCH_OVER' &&
+        incoming().roundEndsAt == 0 &&
+        incoming().revealAutoAdvanceAt == 0 &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'phase', 'winnerUid', 'roundEndsAt', 'revealAutoAdvanceAt', 'updatedAt'
+        ]);
+    }
+
+    // ==================== COLLECTION: versusRooms ====================
+    match /versusRooms/{roomCode} {
+      // Single-doc get: participants always allowed; any verified diver may look up an open LOBBY by exact room code (or check non-existence)
+      allow get: if isVerified() && isValidRoomCode(roomCode) && (
+        resource == null ||
+        isRoomParticipant(existing()) ||
+        (existing().phase == 'LOBBY' && existing().guestUid == '')
+      );
+
+      // Secure list query: ONLY open public Quick Match lobbies (private room-code rooms are never listable)
+      allow list: if isVerified() &&
+        resource.data.phase == 'LOBBY' &&
+        resource.data.isPublicQueue == true &&
+        resource.data.guestUid == '';
+
+      // Create: verified host initializes a clean LOBBY room with strict server timestamps
+      allow create: if isVerified() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        incoming().hostUid == request.auth.uid &&
+        incoming().guestUid == '' &&
+        incoming().phase == 'LOBBY' &&
+        incoming().roundNumber == 0 &&
+        incoming().hostScore == 0 &&
+        incoming().hostDepth == 0 &&
+        incoming().guestScore == 0 &&
+        incoming().guestDepth == 0 &&
+        incoming().hostLockedIn == false &&
+        incoming().guestLockedIn == false &&
+        incoming().hostReady == false &&
+        incoming().guestReady == false &&
+        incoming().currentPrompt == null &&
+        incoming().hostSubmission == null &&
+        incoming().guestSubmission == null &&
+        incoming().lastRound == null &&
+        incoming().winnerUid == '' &&
+        incoming().opponentLeft == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      // Update: validation blueprint FIRST, terminal state lock, then explicit action-based updates
+      allow update: if isVerified() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        existing().phase != 'MATCH_OVER' &&
+        (
+          (roomImmutableFieldsUnchanged() && (
+            isGuestJoinAction() ||
+            isHostSetFormatAction() ||
+            isHostOrchestrateAction() ||
+            isHostSubmitAction() ||
+            isGuestSubmitAction() ||
+            isHostReadyAction() ||
+            isGuestReadyAction() ||
+            isParticipantForfeitAction() ||
+            isEndEndlessAction()
+          )) ||
+          (
+            incoming().roomCode == existing().roomCode &&
+            incoming().hostUid == existing().hostUid &&
+            incoming().isPublicQueue == existing().isPublicQueue &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            isGuestLeaveLobbyAction()
+          )
+        );
+
+      // Delete: host may clean up their own empty LOBBY room
+      allow delete: if isVerified() &&
+        isValidRoomCode(roomCode) &&
+        existing().hostUid == request.auth.uid &&
+        existing().phase == 'LOBBY' &&
+        existing().guestUid == '';
+
+      // ==================== SUBCOLLECTION: rounds (Master Gate) ====================
+      match /rounds/{roundId} {
+        allow get: if isVerified() &&
+          isValidRoomCode(roomCode) &&
+          isValidId(roundId) &&
+          isRoomParticipant(get(/databases/$(database)/documents/versusRooms/$(roomCode)).data);
+
+        allow list: if isVerified() &&
+          isValidRoomCode(roomCode) &&
+          isRoomParticipant(get(/databases/$(database)/documents/versusRooms/$(roomCode)).data);
+
+        allow create: if isVerified() &&
+          isValidRoomCode(roomCode) &&
+          isValidId(roundId) &&
+          isValidRound(incoming(), roomCode) &&
+          get(/databases/$(database)/documents/versusRooms/$(roomCode)).data.hostUid == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/versusRooms/$(roomCode)).data.phase == 'ROUND_REVEAL';
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

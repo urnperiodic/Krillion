@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { io, type Socket } from 'socket.io-client';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Copy,
@@ -10,64 +11,78 @@ import {
   Link2,
   Loader2,
   Lock,
+  LogIn,
+  LogOut,
   Radio,
-  RotateCcw,
   SkipForward,
   Sparkles,
   Swords,
   Users,
   Zap,
 } from 'lucide-react';
+import { auth, googleProvider } from '../firebase';
 import { PROMPT_TIMER_SECONDS, TIERS } from '../data/ocean';
 import type {
   DiveBuddyId,
   KrillSkinId,
   RarityTierId,
   VersusFormat,
-  VersusRoomState,
 } from '../types/game';
+import {
+  createVersusRoom,
+  endEndlessMatch,
+  findOrCreateQuickMatch,
+  finishMatchAsHost,
+  joinVersusRoom,
+  launchNextRoundAsHost,
+  leaveOrForfeitRoom,
+  markReadyForNext,
+  parseRoomCodeInput,
+  resolveRoundAsHost,
+  sanitizeDiverName,
+  setRoomFormat,
+  skipVersusRound,
+  submitVersusAnswer,
+  subscribeToRoom,
+  subscribeToRoomRounds,
+  type FirestoreRoundRecord,
+  type FirestoreSubmission,
+  type FirestoreVersusRoom,
+} from '../utils/firestoreVersus';
 import { soundEngine } from '../utils/sound';
 import { PixelBuddySprite, TierCreatureSprite } from './PixelSprites';
 
 const VERSUS_NAME_KEY = 'krillion_versus_name_v1';
-const VERSUS_CLIENT_ID_KEY = 'krillion_versus_client_id_v1';
 
-function loadSavedName(): string {
+function loadSavedName(fallbackDisplayName?: string | null): string {
   try {
     const raw = window.localStorage.getItem(VERSUS_NAME_KEY);
     if (raw && raw.trim().length > 0) return raw.trim().slice(0, 18);
   } catch {
     // ignore storage failures
   }
+  if (fallbackDisplayName && fallbackDisplayName.trim().length > 0) {
+    const firstWord = fallbackDisplayName.trim().split(/\s+/)[0] || fallbackDisplayName.trim();
+    const cleaned = sanitizeDiverName(firstWord).slice(0, 18);
+    if (cleaned) return cleaned;
+  }
   const suffix = Math.floor(100 + Math.random() * 900);
   return `Diver-${suffix}`;
 }
 
-function getOrCreateClientId(): string {
-  try {
-    const existing = window.sessionStorage.getItem(VERSUS_CLIENT_ID_KEY);
-    if (existing && existing.length >= 6) return existing;
-    const generated =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? `diver_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`
-        : `diver_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    window.sessionStorage.setItem(VERSUS_CLIENT_ID_KEY, generated);
-    return generated;
-  } catch {
-    return `diver_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  }
+interface DerivedDiver {
+  uid: string;
+  name: string;
+  skin: KrillSkinId;
+  buddy: DiveBuddyId;
+  score: number;
+  depth: number;
+  isHost: boolean;
+  lockedIn: boolean;
+  readyForNext: boolean;
 }
 
-function parseRoomCodeInput(raw: string): string {
-  const trimmed = raw.trim();
-  const urlMatch = trimmed.match(/[?&]room=([A-Za-z0-9]{4,8})/i);
-  if (urlMatch) {
-    return urlMatch[1].toUpperCase();
-  }
-  return trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-}
-
-interface VersusArenaProps {
+export interface VersusArenaProps {
   selectedBuddy: DiveBuddyId;
   selectedSkin: KrillSkinId;
   colorblindSymbols: boolean;
@@ -76,7 +91,69 @@ interface VersusArenaProps {
   onDepthChange: (depth: number, tier: RarityTierId | null, plunge: boolean) => void;
 }
 
-export const VersusArena: React.FC<VersusArenaProps> = ({
+interface BoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class VersusErrorBoundary extends Component<
+  { children: React.ReactNode; onExit: () => void },
+  BoundaryState
+> {
+  state: BoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): BoundaryState {
+    let message = 'Something went sideways in the 1v1 arena.';
+    try {
+      const parsed = JSON.parse(error.message) as { error?: string };
+      if (parsed?.error) message = parsed.error;
+    } catch {
+      if (error?.message) message = error.message;
+    }
+    return { hasError: true, message };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[Krillion 1v1 ErrorBoundary]', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="mx-auto flex min-h-dvh w-full max-w-lg flex-col items-center justify-center px-4 text-center">
+          <div className="w-full border-2 border-[#ff4f7b] bg-[#061524]/95 p-6 shadow-[0_0_28px_rgba(255,79,123,0.22)]">
+            <AlertTriangle className="mx-auto h-9 w-9 text-[#ff4f7b]" />
+            <h2 className="mt-3 font-pixel text-base tracking-[0.18em] text-white uppercase">
+              DUEL CONNECTION INTERRUPTED
+            </h2>
+            <p className="mt-2 font-mono text-xs leading-relaxed text-[#9cc6db]">
+              {this.state.message}
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="cyan-box px-5 py-2.5 font-pixel text-xs tracking-[0.18em] text-white uppercase"
+              >
+                RETRY 1v1 LOBBY
+              </button>
+              <button
+                type="button"
+                onClick={this.props.onExit}
+                className="border border-[#2a4f6b] bg-[#04101d] px-5 py-2.5 font-pixel text-xs tracking-[0.16em] text-[#8ab4cb] uppercase hover:border-[#43e8ff] hover:text-white"
+              >
+                SURFACE
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const VersusArenaInner: React.FC<VersusArenaProps> = ({
   selectedBuddy,
   selectedSkin,
   colorblindSymbols,
@@ -84,14 +161,21 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   onExit,
   onDepthChange,
 }) => {
+  // Firebase Auth state
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+
+  // Lobby form state
   const [playerName, setPlayerName] = useState<string>(() => loadSavedName());
   const [selectedFormat, setSelectedFormat] = useState<VersusFormat>(5);
   const [joinCode, setJoinCode] = useState<string>(() => parseRoomCodeInput(initialRoomCode));
 
-  const [mySocketId, setMySocketId] = useState<string | null>(null);
-  const [isConnected, setIsConnected] = useState(false);
-  const [inQueue, setInQueue] = useState(false);
-  const [roomState, setRoomState] = useState<VersusRoomState | null>(null);
+  // Real-time Firestore room state
+  const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
+  const [room, setRoom] = useState<FirestoreVersusRoom | null>(null);
+  const [rounds, setRounds] = useState<FirestoreRoundRecord[]>([]);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Playing turn state
@@ -103,30 +187,37 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
 
-  const clientIdRef = useRef<string>(getOrCreateClientId());
-  const socketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastPhaseKeyRef = useRef<string>('');
   const lastTickSecRef = useRef<number>(99);
-  const activeRoomCodeRef = useRef<string | null>(null);
   const autoJoinedInitialRef = useRef<boolean>(false);
-  const latestProfileRef = useRef({
-    name: playerName,
-    skin: selectedSkin,
-    buddy: selectedBuddy,
-  });
 
-  useEffect(() => {
-    latestProfileRef.current = {
-      name: playerName.trim() || 'Deep Diver',
-      skin: selectedSkin,
-      buddy: selectedBuddy,
-    };
-  }, [playerName, selectedSkin, selectedBuddy]);
+  // Guard refs so Host orchestration transitions fire AT MOST ONCE per state
+  const quickMatchLaunchedRef = useRef<string>('');
+  const resolvedRoundKeyRef = useRef<string>('');
+  const advancedRoundKeyRef = useRef<string>('');
 
+  const cleanDisplayName = sanitizeDiverName(playerName);
+
+  // 1. Auth readiness gate
   useEffect(() => {
-    activeRoomCodeRef.current = roomState?.roomCode ?? null;
-  }, [roomState?.roomCode]);
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (firebaseUser?.displayName) {
+        setPlayerName((prev) => {
+          try {
+            const saved = window.localStorage.getItem(VERSUS_NAME_KEY);
+            if (saved && saved.trim().length > 0) return prev;
+          } catch {
+            // ignore
+          }
+          return loadSavedName(firebaseUser.displayName);
+        });
+      }
+    });
+    return () => unsub();
+  }, []);
 
   // Persist display name
   useEffect(() => {
@@ -138,167 +229,234 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     }
   }, [playerName]);
 
-  // Connect Socket.IO when entering 1v1 Arena
+  // 2. Auto-join invite link (?room=XXXXX) once signed in
   useEffect(() => {
-    let connectFailures = 0;
-    const socket = io({
-      path: '/socket.io',
-      transports: ['polling', 'websocket'],
-      withCredentials: true,
-      reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 800,
-      reconnectionDelayMax: 4000,
-    });
-    socketRef.current = socket;
+    if (!authReady || !user || activeRoomCode) return;
+    const cleanInvite = parseRoomCodeInput(initialRoomCode);
+    if (cleanInvite.length < 4 || autoJoinedInitialRef.current) return;
+    autoJoinedInitialRef.current = true;
 
-    socket.on('connect', () => {
-      connectFailures = 0;
-      setIsConnected(true);
-      setMySocketId(socket.id ?? null);
-      setErrorMsg(null);
-
-      // 1. If we were already inside a room before a brief drop/tab switch, reattach seamlessly
-      if (activeRoomCodeRef.current) {
-        socket.emit(
-          'versus:rejoin',
-          {
-            roomCode: activeRoomCodeRef.current,
-            clientId: clientIdRef.current,
-          },
-          (res: { ok: boolean; error?: string }) => {
-            if (res && !res.ok) {
-              activeRoomCodeRef.current = null;
-              setRoomState(null);
-              if (res.error) setErrorMsg(res.error);
-            }
-          }
-        );
-        return;
-      }
-
-      // 2. If user opened an invite link (?room=XXXXX), auto-join immediately on first connect
-      const cleanInvite = parseRoomCodeInput(initialRoomCode);
-      if (cleanInvite.length >= 4 && !autoJoinedInitialRef.current) {
-        autoJoinedInitialRef.current = true;
-        const prof = latestProfileRef.current;
-        socket.emit(
-          'versus:join',
-          {
-            roomCode: cleanInvite,
-            name: prof.name,
-            skin: prof.skin,
-            buddy: prof.buddy,
-            clientId: clientIdRef.current,
-          },
-          (res: { ok: boolean; error?: string }) => {
-            if (res && !res.ok && res.error) {
-              setErrorMsg(res.error);
-            }
-          }
-        );
-      }
-    });
-
-    socket.on('disconnect', () => {
-      setIsConnected(false);
-    });
-
-    socket.on('connect_error', async (err) => {
-      connectFailures += 1;
-      setIsConnected(false);
-      console.warn('[Krillion 1v1] Socket connect_error:', err?.message ?? err);
-      if (connectFailures >= 3) {
-        try {
-          const probe = await fetch('/socket.io/?EIO=4&transport=polling', {
-            credentials: 'same-origin',
-          });
-          const ct = probe.headers.get('content-type') ?? '';
-          if (ct.includes('text/html') || probe.status === 404) {
-            setErrorMsg(
-              '1v1 Live Duels require the persistent Node Socket.IO server (serverless static hosts like Vercel only support Solo Endless Dive).'
-            );
-            return;
-          }
-        } catch {
-          // ignore probe network error
+    let cancelled = false;
+    setBusyAction('joining');
+    setErrorMsg(null);
+    void joinVersusRoom({
+      roomCode: cleanInvite,
+      uid: user.uid,
+      name: cleanDisplayName,
+      skin: selectedSkin,
+      buddy: selectedBuddy,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          setActiveRoomCode(res.roomCode);
+          soundEngine.playDiveStart();
+        } else {
+          setErrorMsg(res.error);
+          soundEngine.playReject();
         }
-      }
-      setErrorMsg('Reconnecting to the 1v1 duel server...');
-    });
-
-    socket.on('versus:queued', () => {
-      setInQueue(true);
-      setErrorMsg(null);
-    });
-
-    socket.on('versus:queue_cancelled', () => {
-      setInQueue(false);
-    });
-
-    socket.on('versus:state', (nextState: VersusRoomState) => {
-      setInQueue(false);
-      setErrorMsg(null);
-      activeRoomCodeRef.current = nextState.roomCode;
-      setRoomState(nextState);
-    });
-
-    socket.on('versus:judging', () => {
-      setSubmitting(true);
-      setRejectMsg(null);
-    });
-
-    socket.on('versus:rejected', (payload: { reason?: string }) => {
-      setSubmitting(false);
-      soundEngine.playReject();
-      setRejectMsg(payload.reason || "Doesn't fit the prompt — try another!");
-      setShakeKey((k) => k + 1);
-      setAnswer('');
-      window.setTimeout(() => inputRef.current?.focus(), 40);
-    });
-
-    socket.on('versus:locked', (payload: { canonicalName?: string; answer?: string }) => {
-      setSubmitting(false);
-      setRejectMsg(null);
-      setLockedAnswer(payload.canonicalName || payload.answer || '');
-      soundEngine.playDiveStart();
-    });
-
-    socket.on('versus:error', (payload: { message?: string }) => {
-      setErrorMsg(payload.message || 'Action could not be completed.');
-    });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setErrorMsg(err instanceof Error ? err.message : 'Could not join invite link.');
+      })
+      .finally(() => {
+        if (!cancelled) setBusyAction(null);
+      });
 
     return () => {
-      activeRoomCodeRef.current = null;
-      socket.emit('versus:leave');
-      socket.disconnect();
-      socketRef.current = null;
+      cancelled = true;
     };
-  }, [initialRoomCode]);
+  }, [authReady, user, activeRoomCode, initialRoomCode, cleanDisplayName, selectedSkin, selectedBuddy]);
 
-  // Derive myPlayer & opponentPlayer
-  const me = useMemo(
-    () => roomState?.players.find((p) => p.socketId === mySocketId) ?? null,
-    [roomState, mySocketId]
-  );
-  const opponent = useMemo(
-    () => roomState?.players.find((p) => p.socketId !== mySocketId) ?? null,
-    [roomState, mySocketId]
-  );
-
-  // Sync ocean backdrop, sounds, and local turn reset on phase/round transitions
+  // 3. Real-time Firestore listeners (strictly gated on authReady && user && activeRoomCode; NEVER write inside onSnapshot)
   useEffect(() => {
-    if (!roomState) {
+    if (!authReady || !user || !activeRoomCode) {
+      setRoom(null);
+      setRounds([]);
+      return;
+    }
+
+    const unsubRoom = subscribeToRoom(
+      activeRoomCode,
+      (nextRoom) => {
+        if (!nextRoom) {
+          setRoom(null);
+          setActiveRoomCode(null);
+          setErrorMsg('Room was closed by the host.');
+          return;
+        }
+        setRoom(nextRoom);
+        setErrorMsg(null);
+      },
+      (err) => {
+        console.error('[Krillion 1v1] Room listener error:', err);
+        setErrorMsg('Lost sync with duel room. Try rejoining.');
+      }
+    );
+
+    const unsubRounds = subscribeToRoomRounds(
+      activeRoomCode,
+      (list) => {
+        setRounds(list);
+      },
+      (err) => {
+        console.warn('[Krillion 1v1] Rounds listener warning:', err);
+      }
+    );
+
+    return () => {
+      unsubRoom();
+      unsubRounds();
+    };
+  }, [authReady, user, activeRoomCode]);
+
+  // Derive host/guest players
+  const isHost = Boolean(room && user && room.hostUid === user.uid);
+
+  const hostPlayer: DerivedDiver | null = useMemo(() => {
+    if (!room) return null;
+    return {
+      uid: room.hostUid,
+      name: room.hostName,
+      skin: room.hostSkin,
+      buddy: room.hostBuddy,
+      score: room.hostScore,
+      depth: room.hostDepth,
+      isHost: true,
+      lockedIn: room.hostLockedIn,
+      readyForNext: room.hostReady,
+    };
+  }, [room]);
+
+  const guestPlayer: DerivedDiver | null = useMemo(() => {
+    if (!room || !room.guestUid) return null;
+    return {
+      uid: room.guestUid,
+      name: room.guestName || 'Challenger',
+      skin: room.guestSkin,
+      buddy: room.guestBuddy,
+      score: room.guestScore,
+      depth: room.guestDepth,
+      isHost: false,
+      lockedIn: room.guestLockedIn,
+      readyForNext: room.guestReady,
+    };
+  }, [room]);
+
+  const me = useMemo<DerivedDiver | null>(() => {
+    if (!user || !room) return null;
+    if (room.hostUid === user.uid) return hostPlayer;
+    if (room.guestUid === user.uid) return guestPlayer;
+    return null;
+  }, [user, room, hostPlayer, guestPlayer]);
+
+  const opponent = useMemo<DerivedDiver | null>(() => {
+    if (!user || !room) return null;
+    if (room.hostUid === user.uid) return guestPlayer;
+    if (room.guestUid === user.uid) return hostPlayer;
+    return null;
+  }, [user, room, hostPlayer, guestPlayer]);
+
+  const playersList = useMemo(
+    () => [hostPlayer, guestPlayer].filter((p): p is DerivedDiver => p !== null),
+    [hostPlayer, guestPlayer]
+  );
+
+  const usedPromptTexts = useMemo(() => {
+    const texts = rounds.map((r) => r.prompt.text);
+    if (room?.currentPrompt?.text && !texts.includes(room.currentPrompt.text)) {
+      texts.push(room.currentPrompt.text);
+    }
+    return texts;
+  }, [rounds, room?.currentPrompt?.text]);
+
+  // 4. Host Orchestration A: Auto-launch Quick Match as soon as a guest joins
+  useEffect(() => {
+    if (!room || !isHost) return;
+    if (!room.isPublicQueue || room.phase !== 'LOBBY' || !room.guestUid) return;
+    const launchKey = `${room.roomCode}-qm-start`;
+    if (quickMatchLaunchedRef.current === launchKey) return;
+    quickMatchLaunchedRef.current = launchKey;
+
+    void launchNextRoundAsHost(room, []).catch((err) => {
+      console.error('[Krillion 1v1] Quick match launch failed:', err);
+      quickMatchLaunchedRef.current = '';
+      setErrorMsg('Failed to start Quick Match — click Launch to retry.');
+    });
+  }, [room, isHost]);
+
+  // 5. Host Orchestration B: Resolve PLAYING round (immediately when both lock in, or when timer expires)
+  useEffect(() => {
+    if (!room || !isHost || room.phase !== 'PLAYING') return;
+    const roundKey = `${room.roomCode}-${room.roundNumber}`;
+
+    const triggerResolve = () => {
+      if (resolvedRoundKeyRef.current === roundKey) return;
+      resolvedRoundKeyRef.current = roundKey;
+      void resolveRoundAsHost(room).catch((err) => {
+        console.error('[Krillion 1v1] Round resolve failed:', err);
+        resolvedRoundKeyRef.current = '';
+      });
+    };
+
+    if (room.hostLockedIn && room.guestLockedIn) {
+      triggerResolve();
+      return;
+    }
+
+    if (room.roundEndsAt > 0) {
+      const waitMs = Math.max(0, room.roundEndsAt - Date.now()) + 350;
+      const timerId = window.setTimeout(triggerResolve, waitMs);
+      return () => window.clearTimeout(timerId);
+    }
+  }, [room, isHost]);
+
+  // 6. Host Orchestration C: Advance from ROUND_REVEAL (when both ready, or when auto-advance timer expires)
+  useEffect(() => {
+    if (!room || !isHost || room.phase !== 'ROUND_REVEAL') return;
+    const roundKey = `${room.roomCode}-${room.roundNumber}`;
+
+    const triggerAdvance = () => {
+      if (advancedRoundKeyRef.current === roundKey) return;
+      advancedRoundKeyRef.current = roundKey;
+
+      const shouldFinish = room.totalRounds > 0 && room.roundNumber >= room.totalRounds;
+      const action = shouldFinish
+        ? finishMatchAsHost(room)
+        : launchNextRoundAsHost(room, usedPromptTexts);
+
+      void action.catch((err) => {
+        console.error('[Krillion 1v1] Round advance failed:', err);
+        advancedRoundKeyRef.current = '';
+      });
+    };
+
+    if (room.hostReady && room.guestReady) {
+      triggerAdvance();
+      return;
+    }
+
+    if (room.revealAutoAdvanceAt > 0) {
+      const waitMs = Math.max(0, room.revealAutoAdvanceAt - Date.now()) + 350;
+      const timerId = window.setTimeout(triggerAdvance, waitMs);
+      return () => window.clearTimeout(timerId);
+    }
+  }, [room, isHost, usedPromptTexts]);
+
+  // 7. Sync ocean backdrop, sounds, and local turn reset on phase/round transitions
+  useEffect(() => {
+    if (!room) {
       onDepthChange(0, null, false);
       lastPhaseKeyRef.current = '';
       return;
     }
 
-    const phaseKey = `${roomState.phase}-${roomState.roundNumber}`;
+    const phaseKey = `${room.roomCode}-${room.phase}-${room.roundNumber}`;
     if (phaseKey === lastPhaseKeyRef.current) return;
     lastPhaseKeyRef.current = phaseKey;
 
-    if (roomState.phase === 'PLAYING') {
+    if (room.phase === 'PLAYING') {
       setAnswer('');
       setSubmitting(false);
       setRejectMsg(null);
@@ -307,27 +465,28 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
       soundEngine.playDiveStart();
       onDepthChange(me?.depth ?? 0, null, true);
       window.setTimeout(() => inputRef.current?.focus(), 70);
-    } else if (roomState.phase === 'ROUND_REVEAL' && roomState.lastRound && mySocketId) {
-      const myRes = roomState.lastRound.results[mySocketId];
+    } else if (room.phase === 'ROUND_REVEAL' && room.lastRound && user) {
+      const myRes =
+        room.hostUid === user.uid ? room.lastRound.hostResult : room.lastRound.guestResult;
       const tier = myRes?.tier ?? 'missed';
       soundEngine.playTierResult(tier);
       onDepthChange(me?.depth ?? 0, tier, (myRes?.meters ?? 0) > 0);
-    } else if (roomState.phase === 'LOBBY') {
+    } else if (room.phase === 'LOBBY') {
       onDepthChange(0, null, false);
     }
-  }, [roomState, mySocketId, me?.depth, onDepthChange]);
+  }, [room, user, me?.depth, onDepthChange]);
 
-  // Smooth countdown tick for both round timer and reveal auto-advance
+  // 8. Smooth countdown tick for round timer & reveal auto-advance
   useEffect(() => {
-    if (!roomState) return;
-    if (roomState.phase !== 'PLAYING' && roomState.phase !== 'ROUND_REVEAL') return;
+    if (!room) return;
+    if (room.phase !== 'PLAYING' && room.phase !== 'ROUND_REVEAL') return;
 
     const id = window.setInterval(() => {
       const now = Date.now();
       setNowMs(now);
 
-      if (roomState.phase === 'PLAYING' && roomState.roundEndsAt && !me?.lockedIn) {
-        const secs = Math.max(0, Math.ceil((roomState.roundEndsAt - now) / 1000));
+      if (room.phase === 'PLAYING' && room.roundEndsAt > 0 && !me?.lockedIn) {
+        const secs = Math.max(0, Math.ceil((room.roundEndsAt - now) / 1000));
         if (secs <= 5 && secs > 0 && secs !== lastTickSecRef.current) {
           lastTickSecRef.current = secs;
           soundEngine.playTick(true);
@@ -336,15 +495,18 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     }, 150);
 
     return () => window.clearInterval(id);
-  }, [roomState, me?.lockedIn]);
+  }, [room, me?.lockedIn]);
 
-  // Press Enter on ROUND_REVEAL to mark ready
+  // 9. Keyboard shortcut: Enter on ROUND_REVEAL marks ready
   const handleReadyNext = useCallback(() => {
-    socketRef.current?.emit('versus:next_ready');
-  }, []);
+    if (!room || !user || me?.readyForNext) return;
+    void markReadyForNext(room, user.uid).catch((err) => {
+      console.error('[Krillion 1v1] Ready error:', err);
+    });
+  }, [room, user, me?.readyForNext]);
 
   useEffect(() => {
-    if (roomState?.phase !== 'ROUND_REVEAL' || me?.readyForNext) return;
+    if (room?.phase !== 'ROUND_REVEAL' || me?.readyForNext) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -353,120 +515,225 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [roomState?.phase, me?.readyForNext, handleReadyNext]);
+  }, [room?.phase, me?.readyForNext, handleReadyNext]);
 
-  const cleanDisplayName = playerName.trim() || 'Deep Diver';
-
-  const handleQuickMatch = () => {
-    if (!socketRef.current || !isConnected) return;
+  // Auth handlers
+  const handleGoogleSignIn = async () => {
+    setSigningIn(true);
     setErrorMsg(null);
-    soundEngine.playDiveStart();
-    socketRef.current.emit('versus:quickmatch', {
-      name: cleanDisplayName,
-      skin: selectedSkin,
-      buddy: selectedBuddy,
-      clientId: clientIdRef.current,
-    });
+    try {
+      await signInWithPopup(auth, googleProvider);
+      soundEngine.playDiveStart();
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setErrorMsg('Sign-in popup was closed. Click again when ready to dive!');
+      } else if (code === 'auth/popup-blocked') {
+        setErrorMsg('Browser blocked the Google sign-in popup — please allow popups for this site.');
+      } else {
+        setErrorMsg('Could not sign in with Google right now. Please try again.');
+      }
+    } finally {
+      setSigningIn(false);
+    }
   };
 
-  const handleCancelQueue = () => {
-    socketRef.current?.emit('versus:cancel_queue');
-    setInQueue(false);
+  const handleSignOut = async () => {
+    if (room && user) {
+      await leaveOrForfeitRoom(room, user.uid, cleanDisplayName).catch(() => undefined);
+    }
+    setActiveRoomCode(null);
+    setRoom(null);
+    setRounds([]);
+    await signOut(auth).catch(() => undefined);
   };
 
-  const handleCreateRoom = () => {
-    if (!socketRef.current || !isConnected) return;
+  // Lobby & Match Action Handlers
+  const handleQuickMatch = async () => {
+    if (!user || busyAction) return;
+    setBusyAction('quickmatch');
     setErrorMsg(null);
     soundEngine.playDiveStart();
-    socketRef.current.emit(
-      'versus:create',
-      {
+    try {
+      const res = await findOrCreateQuickMatch({
+        uid: user.uid,
+        name: cleanDisplayName,
+        skin: selectedSkin,
+        buddy: selectedBuddy,
+      });
+      setActiveRoomCode(res.roomCode);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Quick Match failed — try again.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCreateRoom = async () => {
+    if (!user || busyAction) return;
+    setBusyAction('create');
+    setErrorMsg(null);
+    soundEngine.playDiveStart();
+    try {
+      const code = await createVersusRoom({
+        uid: user.uid,
         name: cleanDisplayName,
         skin: selectedSkin,
         buddy: selectedBuddy,
         totalRounds: selectedFormat,
-        clientId: clientIdRef.current,
-      },
-      (res: { ok: boolean; roomCode?: string; error?: string }) => {
-        if (res && !res.ok && res.error) {
-          setErrorMsg(res.error);
-        } else if (res?.roomCode) {
-          activeRoomCodeRef.current = res.roomCode;
-        }
-      }
-    );
+        isPublicQueue: false,
+      });
+      setActiveRoomCode(code);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not create room — try again.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
-  const handleJoinRoom = (e: React.FormEvent) => {
+  const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!socketRef.current || !isConnected) return;
+    if (!user || busyAction) return;
     const code = parseRoomCodeInput(joinCode);
     if (code.length < 4) {
       setErrorMsg('Enter a 5-character room code to join.');
       return;
     }
     setJoinCode(code);
+    setBusyAction('join');
     setErrorMsg(null);
     soundEngine.playDiveStart();
-    socketRef.current.emit(
-      'versus:join',
-      {
+    try {
+      const res = await joinVersusRoom({
         roomCode: code,
+        uid: user.uid,
         name: cleanDisplayName,
         skin: selectedSkin,
         buddy: selectedBuddy,
-        clientId: clientIdRef.current,
-      },
-      (res: { ok: boolean; roomCode?: string; error?: string }) => {
-        if (res && !res.ok && res.error) {
-          setErrorMsg(res.error);
-          soundEngine.playReject();
-        } else if (res?.roomCode) {
-          activeRoomCodeRef.current = res.roomCode;
-        }
+      });
+      if (res.ok) {
+        setActiveRoomCode(res.roomCode);
+      } else {
+        setErrorMsg(res.error);
+        soundEngine.playReject();
       }
-    );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not join room.');
+      soundEngine.playReject();
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleChangeFormat = (fmt: VersusFormat) => {
     setSelectedFormat(fmt);
-    if (roomState?.phase === 'LOBBY' && me?.isHost) {
-      socketRef.current?.emit('versus:set_format', { totalRounds: fmt });
+    if (room?.phase === 'LOBBY' && isHost) {
+      void setRoomFormat(room.roomCode, fmt).catch((err) => {
+        console.error('[Krillion 1v1] Set format failed:', err);
+      });
     }
   };
 
-  const handleStartDuel = () => {
-    socketRef.current?.emit('versus:start');
+  const handleStartDuel = async () => {
+    if (!room || !isHost || !room.guestUid || busyAction) return;
+    setBusyAction('start');
+    setErrorMsg(null);
+    try {
+      await launchNextRoundAsHost(room, []);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to launch duel.');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
-  const handleSubmitAnswer = (e: React.FormEvent) => {
+  const handleSubmitAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!socketRef.current || submitting || me?.lockedIn) return;
+    if (!room || !user || submitting || me?.lockedIn) return;
     const trimmed = answer.trim();
     if (!trimmed) return;
-    socketRef.current.emit('versus:submit', { answer: trimmed });
+
+    setSubmitting(true);
+    setRejectMsg(null);
+    try {
+      const res = await submitVersusAnswer({
+        room,
+        uid: user.uid,
+        name: cleanDisplayName,
+        rawAnswer: trimmed,
+      });
+      if (res.ok) {
+        setLockedAnswer(res.canonicalName);
+        soundEngine.playDiveStart();
+      } else {
+        soundEngine.playReject();
+        setRejectMsg(res.reason);
+        setShakeKey((k) => k + 1);
+        setAnswer('');
+        window.setTimeout(() => inputRef.current?.focus(), 40);
+      }
+    } catch (err) {
+      soundEngine.playReject();
+      setRejectMsg(
+        err instanceof Error ? err.message : 'Judge connection hiccup — hit Drop again!'
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleSkipRound = () => {
-    if (!socketRef.current || submitting || me?.lockedIn) return;
-    socketRef.current.emit('versus:skip');
+  const handleSkipRound = async () => {
+    if (!room || !user || submitting || me?.lockedIn) return;
+    setSubmitting(true);
+    setRejectMsg(null);
+    try {
+      await skipVersusRound({
+        room,
+        uid: user.uid,
+        name: cleanDisplayName,
+      });
+      setLockedAnswer('Skipped');
+    } catch (err) {
+      setRejectMsg(err instanceof Error ? err.message : 'Could not skip round.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleLeaveRoomToLobby = () => {
-    activeRoomCodeRef.current = null;
-    socketRef.current?.emit('versus:leave');
-    setRoomState(null);
-    setInQueue(false);
+  const handleEndEndless = async () => {
+    if (!room || room.totalRounds !== 0 || room.phase !== 'ROUND_REVEAL') return;
+    try {
+      await endEndlessMatch(room);
+    } catch (err) {
+      console.error('[Krillion 1v1] End endless failed:', err);
+    }
+  };
+
+  const handleLeaveRoomToLobby = async () => {
+    if (room && user) {
+      await leaveOrForfeitRoom(room, user.uid, cleanDisplayName).catch(() => undefined);
+    }
+    setActiveRoomCode(null);
+    setRoom(null);
+    setRounds([]);
     setErrorMsg(null);
+    setBusyAction(null);
     onDepthChange(0, null, false);
   };
 
+  const handleSurfaceExit = async () => {
+    if (room && user && room.phase !== 'MATCH_OVER') {
+      await leaveOrForfeitRoom(room, user.uid, cleanDisplayName).catch(() => undefined);
+    }
+    onExit();
+  };
+
   const handleCopy = async (kind: 'code' | 'link') => {
-    if (!roomState) return;
+    if (!room) return;
     const text =
       kind === 'code'
-        ? roomState.roomCode
-        : `${window.location.origin}${window.location.pathname}?room=${roomState.roomCode}`;
+        ? room.roomCode
+        : `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedType(kind);
@@ -477,34 +744,57 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
   };
 
   const secondsLeft = useMemo(() => {
-    if (!roomState?.roundEndsAt) return PROMPT_TIMER_SECONDS;
-    return Math.max(0, Math.ceil((roomState.roundEndsAt - nowMs) / 1000));
-  }, [roomState?.roundEndsAt, nowMs]);
+    if (!room?.roundEndsAt) return PROMPT_TIMER_SECONDS;
+    return Math.max(0, Math.ceil((room.roundEndsAt - nowMs) / 1000));
+  }, [room?.roundEndsAt, nowMs]);
 
   const revealSecondsLeft = useMemo(() => {
-    if (!roomState?.revealAutoAdvanceAt) return 0;
-    return Math.max(0, Math.ceil((roomState.revealAutoAdvanceAt - nowMs) / 1000));
-  }, [roomState?.revealAutoAdvanceAt, nowMs]);
+    if (!room?.revealAutoAdvanceAt) return 0;
+    return Math.max(0, Math.ceil((room.revealAutoAdvanceAt - nowMs) / 1000));
+  }, [room?.revealAutoAdvanceAt, nowMs]);
 
   const oxygenPct = Math.max(0, Math.min(100, (secondsLeft / PROMPT_TIMER_SECONDS) * 100));
   const urgentAir = secondsLeft <= 6;
 
   const isMatchActive =
-    roomState &&
-    (roomState.phase === 'GENERATING' ||
-      roomState.phase === 'PLAYING' ||
-      roomState.phase === 'ROUND_REVEAL');
+    room &&
+    (room.phase === 'GENERATING' ||
+      room.phase === 'PLAYING' ||
+      room.phase === 'ROUND_REVEAL');
 
-  const formatLabel = (fmt: VersusFormat) =>
-    fmt === 0 ? 'ENDLESS ∞' : `${fmt} ROUNDS`;
+  const formatLabel = (fmt: VersusFormat) => (fmt === 0 ? 'ENDLESS ∞' : `${fmt} ROUNDS`);
 
   const getSquareColor = (tier: RarityTierId) =>
     tier === 'missed' ? '#334e68' : TIERS[tier].color;
 
+  const getRoundResultForUid = (
+    rec: { hostResult: FirestoreSubmission; guestResult: FirestoreSubmission },
+    uid: string
+  ): FirestoreSubmission | null => {
+    if (rec.hostResult.uid === uid) return rec.hostResult;
+    if (rec.guestResult.uid === uid) return rec.guestResult;
+    return null;
+  };
+
+  const displayHistory: Array<{
+    roundNumber: number;
+    prompt: FirestoreRoundRecord['prompt'];
+    hostResult: FirestoreSubmission;
+    guestResult: FirestoreSubmission;
+  }> = useMemo(() => {
+    if (rounds.length > 0) return rounds;
+    if (room?.lastRound) return [room.lastRound];
+    return [];
+  }, [rounds, room?.lastRound]);
+
+  const isScanningQuickMatch = Boolean(
+    room && room.phase === 'LOBBY' && room.isPublicQueue && !room.guestUid
+  );
+
   return (
     <div className="relative flex min-h-dvh w-full flex-col">
       {/* ==================== TOP FLOATING 1v1 SPLIT HUD ==================== */}
-      {isMatchActive && roomState && (
+      {isMatchActive && room && (
         <header className="fixed left-1/2 top-0 z-20 flex w-full max-w-3xl -translate-x-1/2 items-start justify-between gap-2 px-3 sm:gap-5 sm:px-6">
           {/* YOU Scoreboard */}
           <div className="min-w-[116px] flex-1 border-x border-b border-[#43e8ff]/55 bg-[#061526]/88 px-3 py-2 backdrop-blur-xs sm:max-w-[210px] sm:px-4">
@@ -512,7 +802,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               <span className="truncate font-mono text-[10px] font-bold tracking-wider text-[#43e8ff] uppercase">
                 {me?.name ?? 'YOU'} (YOU)
               </span>
-              {roomState.phase === 'PLAYING' && me?.lockedIn && (
+              {room.phase === 'PLAYING' && me?.lockedIn && (
                 <Lock className="h-3 w-3 shrink-0 text-[#34d399]" />
               )}
             </div>
@@ -529,11 +819,11 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
           {/* Center Round Progress */}
           <div className="flex flex-col items-center pt-2 text-center">
             <div className="flex items-center gap-1">
-              {roomState.totalRounds > 0 ? (
-                Array.from({ length: roomState.totalRounds }).map((_, idx) => {
-                  const rec = roomState.history[idx];
-                  const myRec = rec && mySocketId ? rec.results[mySocketId] : null;
-                  const isCurrent = idx + 1 === roomState.roundNumber;
+              {room.totalRounds > 0 ? (
+                Array.from({ length: room.totalRounds }).map((_, idx) => {
+                  const rec = displayHistory[idx];
+                  const myRec = rec && user ? getRoundResultForUid(rec, user.uid) : null;
+                  const isCurrent = idx + 1 === room.roundNumber;
                   return (
                     <div
                       key={idx}
@@ -551,8 +841,8 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 })
               ) : (
                 <>
-                  {roomState.history.slice(-5).map((rec) => {
-                    const myRec = mySocketId ? rec.results[mySocketId] : null;
+                  {displayHistory.slice(-5).map((rec) => {
+                    const myRec = user ? getRoundResultForUid(rec, user.uid) : null;
                     return (
                       <div
                         key={rec.roundNumber}
@@ -574,19 +864,26 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               )}
             </div>
             <div className="mt-1.5 font-mono text-[9px] tracking-[0.2em] text-[#9cc6db] uppercase tabular-nums">
-              {roomState.totalRounds > 0
-                ? `ROUND ${roomState.roundNumber} OF ${roomState.totalRounds}`
-                : `ROUND #${roomState.roundNumber} · ∞`}
+              {room.totalRounds > 0
+                ? `ROUND ${room.roundNumber} OF ${room.totalRounds}`
+                : `ROUND #${room.roundNumber} · ∞`}
             </div>
-            <div className="mt-0.5 font-mono text-[8px] tracking-[0.2em] text-[#ff7b9c] uppercase">
-              1v1 DUEL · {roomState.roomCode}
+            <div className="mt-0.5 flex items-center gap-2 font-mono text-[8px] tracking-[0.2em] text-[#ff7b9c] uppercase">
+              <span>1v1 DUEL · {room.roomCode}</span>
+              <button
+                type="button"
+                onClick={handleLeaveRoomToLobby}
+                className="underline decoration-[#ff7b9c]/50 transition hover:text-white"
+              >
+                FORFEIT
+              </button>
             </div>
           </div>
 
           {/* OPPONENT Scoreboard */}
           <div className="min-w-[116px] flex-1 border-x border-b border-[#ff4f7b]/55 bg-[#061526]/88 px-3 py-2 text-right backdrop-blur-xs sm:max-w-[210px] sm:px-4">
             <div className="flex items-center justify-between gap-1">
-              {roomState.phase === 'PLAYING' && (
+              {room.phase === 'PLAYING' && (
                 <span
                   className={`font-mono text-[9px] tracking-wider uppercase ${
                     opponent?.lockedIn ? 'text-[#34d399]' : 'text-[#8ab4cb]'
@@ -613,17 +910,16 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
       {/* ==================== MAIN CONTENT SWITCHER ==================== */}
       <AnimatePresence mode="wait">
-        {/* 1. ENTRY LOBBY (Not yet in a room) */}
-        {!roomState && (
+        {/* 0. AUTH LOADING OR GOOGLE SIGN-IN GATE */}
+        {(!authReady || !user) && (
           <motion.section
-            key="versus-entry"
+            key="versus-auth"
             initial={{ opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -14 }}
             transition={{ duration: 0.22 }}
-            className="mx-auto flex min-h-dvh w-full max-w-2xl flex-col justify-center px-4 pb-10 pt-16"
+            className="mx-auto flex min-h-dvh w-full max-w-xl flex-col justify-center px-4 pb-10 pt-16"
           >
-            {/* Header Row */}
             <div className="mb-5 flex items-center justify-between gap-3">
               <button
                 type="button"
@@ -637,6 +933,93 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               <div className="flex items-center gap-2 font-pixel text-xs tracking-[0.2em] text-[#ff4f7b] uppercase">
                 <Swords className="h-4 w-4" />
                 <span>1v1 VERSUS ARENA</span>
+              </div>
+            </div>
+
+            <div className="border-2 border-[#43e8ff] bg-[#061524]/92 p-6 text-center shadow-[0_0_32px_rgba(67,232,255,0.18)] backdrop-blur-xs">
+              {!authReady ? (
+                <div className="flex flex-col items-center py-6">
+                  <Loader2 className="h-8 w-8 animate-spin text-[#43e8ff]" />
+                  <p className="mt-3 font-mono text-xs text-[#8bb7cf]">
+                    Connecting to live 1v1 arena...
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="mx-auto flex h-14 w-14 items-center justify-center border border-[#43e8ff]/50 bg-[#081c30]">
+                    <PixelBuddySprite id={selectedBuddy} size={40} />
+                  </div>
+                  <h1 className="mt-4 font-pixel text-xl tracking-[0.18em] text-white uppercase sm:text-2xl">
+                    DIVER SIGN-IN REQUIRED
+                  </h1>
+                  <p className="mx-auto mt-2.5 max-w-md font-mono text-xs leading-relaxed text-[#8bb7cf]">
+                    Sign in with Google to create live 1v1 room codes, share invite links, and
+                    battle challengers in real time from any device.
+                  </p>
+                  {initialRoomCode && (
+                    <div className="mt-3 inline-block border border-[#34d399]/60 bg-[#072622] px-3 py-1.5 font-mono text-[11px] text-[#7df2c4]">
+                      Room invite detected: <strong className="tracking-widest">{parseRoomCodeInput(initialRoomCode)}</strong> — you&apos;ll join automatically after sign-in.
+                    </div>
+                  )}
+                  {errorMsg && (
+                    <div className="mt-4 border border-[#ff4f7b] bg-[#2a0c1a]/90 px-3.5 py-2 font-mono text-xs text-[#ff9bb4]">
+                      {errorMsg}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={signingIn}
+                    className="cyan-box mt-6 inline-flex w-full items-center justify-center gap-3 px-6 py-4 font-pixel text-xs tracking-[0.2em] text-white uppercase transition disabled:opacity-50"
+                  >
+                    {signingIn ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
+                    ) : (
+                      <LogIn className="h-4 w-4 text-[#43e8ff]" />
+                    )}
+                    <span>{signingIn ? 'SIGNING IN...' : 'SIGN IN WITH GOOGLE ▼'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </motion.section>
+        )}
+
+        {/* 1. ENTRY LOBBY (Signed in, not yet in a room) */}
+        {authReady && user && !room && (
+          <motion.section
+            key="versus-entry"
+            initial={{ opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -14 }}
+            transition={{ duration: 0.22 }}
+            className="mx-auto flex min-h-dvh w-full max-w-2xl flex-col justify-center px-4 pb-10 pt-16"
+          >
+            {/* Header Row */}
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleSurfaceExit}
+                className="inline-flex items-center gap-2 border border-[#2a4f6b] bg-[#061524]/90 px-3 py-2 font-mono text-[11px] tracking-wider text-[#9cc6db] uppercase transition hover:border-[#43e8ff] hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Surface</span>
+              </button>
+
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2 font-pixel text-xs tracking-[0.2em] text-[#ff4f7b] uppercase">
+                  <Swords className="h-4 w-4" />
+                  <span>1v1 VERSUS ARENA</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  title="Sign out"
+                  className="inline-flex items-center gap-1.5 border border-[#234561] bg-[#061524]/90 px-2.5 py-1.5 font-mono text-[10px] tracking-wider text-[#7ea7bf] uppercase transition hover:border-[#ff4f7b] hover:text-[#ff9bb4]"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>Sign Out</span>
+                </button>
               </div>
             </div>
 
@@ -681,45 +1064,25 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 </div>
               )}
 
-              {!isConnected && !errorMsg && (
-                <div className="mb-4 flex items-center justify-center gap-2 border border-[#244e6e] bg-[#071a2d]/90 px-3.5 py-2 font-mono text-xs text-[#8bb7cf]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#43e8ff]" />
-                  <span>Connecting to 1v1 arena...</span>
-                </div>
-              )}
-
               {/* Quick Match CTA */}
-              {inQueue ? (
-                <div className="mb-5 border-2 border-[#43e8ff] bg-[#082036] p-4 text-center">
-                  <div className="flex items-center justify-center gap-2 font-pixel text-xs tracking-[0.2em] text-[#43e8ff] uppercase">
-                    <Radio className="h-4 w-4 animate-pulse" />
-                    <span>SCANNING TRENCH FOR OPPONENT...</span>
-                  </div>
-                  <p className="mt-2 font-mono text-[11px] text-[#8bb7cf]">
-                    Waiting for another live diver to enter Quick Match. Or create a Private Room to invite a friend!
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleCancelQueue}
-                    className="mt-3 border border-[#ff4f7b]/70 bg-[#1a0c18] px-4 py-1.5 font-mono text-[10px] tracking-widest text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
-                  >
-                    Cancel Search
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleQuickMatch}
-                  disabled={!isConnected}
-                  className="cyan-box group mb-5 flex w-full items-center justify-center gap-3 px-6 py-4 font-pixel text-sm tracking-[0.2em] text-white uppercase transition disabled:opacity-50"
-                >
+              <button
+                type="button"
+                onClick={handleQuickMatch}
+                disabled={Boolean(busyAction)}
+                className="cyan-box group mb-5 flex w-full items-center justify-center gap-3 px-6 py-4 font-pixel text-sm tracking-[0.2em] text-white uppercase transition disabled:opacity-50"
+              >
+                {busyAction === 'quickmatch' ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
+                ) : (
                   <Zap className="h-4 w-4 text-[#43e8ff]" />
-                  <span>QUICK MATCH 1v1</span>
-                  <span className="text-xs transition-transform group-hover:translate-y-0.5">
-                    ▼
-                  </span>
-                </button>
-              )}
+                )}
+                <span>
+                  {busyAction === 'quickmatch' ? 'SEARCHING TRENCH...' : 'QUICK MATCH 1v1'}
+                </span>
+                <span className="text-xs transition-transform group-hover:translate-y-0.5">
+                  ▼
+                </span>
+              </button>
 
               {/* Private Room Create / Join Grid */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -755,10 +1118,10 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                   <button
                     type="button"
                     onClick={handleCreateRoom}
-                    disabled={!isConnected || inQueue}
+                    disabled={Boolean(busyAction)}
                     className="mt-4 w-full border-2 border-[#34d399] bg-[#072622] px-4 py-2.5 font-pixel text-[11px] tracking-[0.18em] text-[#7df2c4] uppercase transition hover:bg-[#34d399] hover:text-[#04121d] disabled:opacity-45"
                   >
-                    CREATE ROOM ▼
+                    {busyAction === 'create' ? 'CREATING...' : 'CREATE ROOM ▼'}
                   </button>
                 </div>
 
@@ -773,7 +1136,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                       <span>JOIN WITH CODE</span>
                     </div>
                     <p className="mt-1.5 font-mono text-[11px] text-[#7eaac2]">
-                      Enter your friend&apos;s room code to drop into their lobby.
+                      Paste a room code or full invite link to drop in.
                     </p>
 
                     <input
@@ -790,10 +1153,10 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
                   <button
                     type="submit"
-                    disabled={!isConnected || inQueue || joinCode.trim().length < 4}
+                    disabled={Boolean(busyAction) || joinCode.trim().length < 4}
                     className="mt-4 w-full border-2 border-[#ff4f7b] bg-[#260d1c] px-4 py-2.5 font-pixel text-[11px] tracking-[0.18em] text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white disabled:opacity-45"
                   >
-                    JOIN DUEL ▼
+                    {busyAction === 'join' ? 'JOINING...' : 'JOIN DUEL ▼'}
                   </button>
                 </form>
               </div>
@@ -801,8 +1164,62 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
           </motion.section>
         )}
 
-        {/* 2. PRIVATE ROOM WAITING LOBBY */}
-        {roomState && roomState.phase === 'LOBBY' && (
+        {/* 2A. QUICK MATCH SCANNING LOBBY */}
+        {room && isScanningQuickMatch && (
+          <motion.section
+            key="versus-quickmatch-wait"
+            initial={{ opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -14 }}
+            transition={{ duration: 0.22 }}
+            className="mx-auto flex min-h-dvh w-full max-w-xl flex-col justify-center px-4 pb-10 pt-16"
+          >
+            <div className="border-2 border-[#43e8ff] bg-[#061524]/92 p-6 text-center shadow-[0_0_32px_rgba(67,232,255,0.2)] backdrop-blur-xs">
+              <div className="flex items-center justify-center gap-2 font-pixel text-sm tracking-[0.2em] text-[#43e8ff] uppercase">
+                <Radio className="h-4 w-4 animate-pulse" />
+                <span>SCANNING TRENCH FOR OPPONENT...</span>
+              </div>
+              <p className="mt-3 font-mono text-xs leading-relaxed text-[#8bb7cf]">
+                Waiting for another live diver to enter Quick Match. The duel launches
+                automatically the instant someone connects!
+              </p>
+
+              <div className="mt-4 border border-[#214766] bg-[#04101d] px-4 py-3">
+                <div className="font-mono text-[10px] tracking-[0.22em] text-[#7ea7bf] uppercase">
+                  OR INVITE A FRIEND DIRECTLY
+                </div>
+                <div className="mt-1 font-pixel text-xl tracking-[0.3em] text-[#43e8ff]">
+                  {room.roomCode}
+                </div>
+                <div className="mt-2.5 flex justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('link')}
+                    className="inline-flex items-center gap-1.5 border border-[#2d5e82] bg-[#081f33] px-3 py-1.5 font-mono text-[10px] tracking-wider text-[#cbeeff] uppercase transition hover:border-[#43e8ff]"
+                  >
+                    {copiedType === 'link' ? (
+                      <Check className="h-3.5 w-3.5 text-[#34d399]" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>{copiedType === 'link' ? 'Copied Link!' : 'Copy Invite Link'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleLeaveRoomToLobby}
+                className="mt-5 border border-[#ff4f7b]/70 bg-[#1a0c18] px-5 py-2 font-mono text-[11px] tracking-widest text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
+              >
+                Cancel Search
+              </button>
+            </div>
+          </motion.section>
+        )}
+
+        {/* 2B. PRIVATE ROOM WAITING LOBBY */}
+        {room && room.phase === 'LOBBY' && !isScanningQuickMatch && (
           <motion.section
             key="versus-lobby"
             initial={{ opacity: 0, y: 14 }}
@@ -822,7 +1239,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               </button>
 
               <span className="font-mono text-[11px] tracking-[0.2em] text-[#43e8ff] uppercase">
-                PRIVATE DUEL LOBBY
+                {room.isPublicQueue ? 'QUICK MATCH LOBBY' : 'PRIVATE DUEL LOBBY'}
               </span>
             </div>
 
@@ -833,7 +1250,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                   SHARE ROOM CODE
                 </div>
                 <div className="mt-2 font-pixel text-3xl tracking-[0.35em] text-[#43e8ff] drop-shadow-[0_0_12px_rgba(67,232,255,0.5)] sm:text-4xl">
-                  {roomState.roomCode}
+                  {room.roomCode}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -858,14 +1275,22 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                     ) : (
                       <Link2 className="h-3.5 w-3.5" />
                     )}
-                    <span>{copiedType === 'link' ? 'Copied Invite Link!' : 'Copy Invite Link'}</span>
+                    <span>
+                      {copiedType === 'link' ? 'Copied Invite Link!' : 'Copy Invite Link'}
+                    </span>
                   </button>
                 </div>
               </div>
 
-              {roomState.notice && (
+              {room.notice && (
                 <div className="mt-3 border border-[#facc15]/50 bg-[#1f1a08] px-3 py-2 text-center font-mono text-[11px] text-[#fde047]">
-                  {roomState.notice}
+                  {room.notice}
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="mt-3 border border-[#ff4f7b] bg-[#2a0c1a]/90 px-3 py-2 text-center font-mono text-[11px] text-[#ff9bb4]">
+                  {errorMsg}
                 </div>
               )}
 
@@ -874,7 +1299,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 <span className="font-mono text-[10px] tracking-[0.2em] text-[#8ab4cb] uppercase">
                   MATCH LENGTH
                 </span>
-                {me?.isHost ? (
+                {isHost ? (
                   <div className="flex items-center gap-1.5">
                     {([5, 7, 0] as VersusFormat[]).map((fmt) => (
                       <button
@@ -882,7 +1307,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                         type="button"
                         onClick={() => handleChangeFormat(fmt)}
                         className={`border px-2.5 py-1 font-mono text-[10px] tracking-wider uppercase transition ${
-                          roomState.totalRounds === fmt
+                          room.totalRounds === fmt
                             ? 'border-[#43e8ff] bg-[#103452] font-bold text-white'
                             : 'border-[#1f4460] bg-[#04101d] text-[#7ea7bf] hover:border-[#43e8ff]/50'
                         }`}
@@ -893,18 +1318,18 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                   </div>
                 ) : (
                   <span className="font-mono text-xs font-bold text-[#43e8ff]">
-                    {formatLabel(roomState.totalRounds)}
+                    {formatLabel(room.totalRounds)}
                   </span>
                 )}
               </div>
 
               {/* 2 Diver Slots */}
               <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {roomState.players.map((p) => {
-                  const isMe = p.socketId === mySocketId;
+                {playersList.map((p) => {
+                  const isMe = user && p.uid === user.uid;
                   return (
                     <div
-                      key={p.socketId}
+                      key={p.uid}
                       className={`flex items-center gap-3 border-2 p-3.5 ${
                         isMe
                           ? 'border-[#43e8ff] bg-[#0a2339]'
@@ -922,18 +1347,14 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                           {p.isHost && <Crown className="h-3.5 w-3.5 shrink-0 text-[#facc15]" />}
                         </div>
                         <div className="mt-1 font-mono text-[10px] tracking-wider text-[#8bb7cf] uppercase">
-                          {!p.connected
-                            ? 'RECONNECTING...'
-                            : isMe
-                              ? 'YOU · READY'
-                              : 'CHALLENGER · READY'}
+                          {isMe ? 'YOU · READY' : 'CHALLENGER · READY'}
                         </div>
                       </div>
                     </div>
                   );
                 })}
 
-                {roomState.players.length < 2 && (
+                {playersList.length < 2 && (
                   <div className="flex items-center gap-3 border-2 border-dashed border-[#2b5270] bg-[#051423]/70 p-3.5">
                     <div className="flex h-12 w-12 shrink-0 items-center justify-center border border-[#244661] bg-[#04101d]">
                       <Loader2 className="h-5 w-5 animate-spin text-[#43e8ff]" />
@@ -950,18 +1371,24 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
               {/* Start Button */}
               <div className="mt-5">
-                {me?.isHost ? (
+                {isHost ? (
                   <button
                     type="button"
                     onClick={handleStartDuel}
-                    disabled={roomState.players.length < 2}
+                    disabled={playersList.length < 2 || busyAction === 'start'}
                     className="cyan-box flex w-full items-center justify-center gap-3 px-6 py-4 font-pixel text-sm tracking-[0.2em] text-white uppercase transition disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    <Swords className="h-4 w-4 text-[#43e8ff]" />
+                    {busyAction === 'start' ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
+                    ) : (
+                      <Swords className="h-4 w-4 text-[#43e8ff]" />
+                    )}
                     <span>
-                      {roomState.players.length < 2
+                      {playersList.length < 2
                         ? 'WAITING FOR CHALLENGER...'
-                        : 'LAUNCH 1v1 DUEL ▼'}
+                        : busyAction === 'start'
+                          ? 'LAUNCHING...'
+                          : 'LAUNCH 1v1 DUEL ▼'}
                     </span>
                   </button>
                 ) : (
@@ -975,9 +1402,9 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         )}
 
         {/* 3. GENERATING PROMPT INTERSTITIAL */}
-        {roomState && roomState.phase === 'GENERATING' && (
+        {room && room.phase === 'GENERATING' && (
           <motion.section
-            key={`versus-gen-${roomState.roundNumber}`}
+            key={`versus-gen-${room.roundNumber}`}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -985,7 +1412,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
           >
             <Loader2 className="h-10 w-10 animate-spin text-[#43e8ff]" />
             <div className="mt-4 font-pixel text-lg tracking-[0.22em] text-white uppercase">
-              ROUND {roomState.roundNumber}
+              ROUND {room.roundNumber}
             </div>
             <p className="mt-2 font-mono text-xs tracking-wider text-[#8bb7cf]">
               charting a fresh prompt from the deep...
@@ -994,9 +1421,9 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         )}
 
         {/* 4. ACTIVE 1v1 PLAYING ROUND */}
-        {roomState && roomState.phase === 'PLAYING' && roomState.currentPrompt && (
+        {room && room.phase === 'PLAYING' && room.currentPrompt && (
           <motion.section
-            key={`versus-play-${roomState.roundNumber}`}
+            key={`versus-play-${room.roundNumber}`}
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -14 }}
@@ -1031,7 +1458,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
             <div className="mb-2 inline-flex items-center gap-1.5 font-mono text-[9px] tracking-[0.22em] text-[#7eaac2] uppercase">
               <Sparkles className="h-3 w-3 text-[#43e8ff]" />
               <span>
-                {roomState.currentPrompt.source === 'ai'
+                {room.currentPrompt.source === 'ai'
                   ? 'AI-GENERATED PROMPT'
                   : 'CURATED VAULT PROMPT'}
               </span>
@@ -1039,12 +1466,10 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
             {/* Prompt Title */}
             <h2 className="font-pixel text-2xl leading-snug tracking-wide text-white drop-shadow-[0_2px_14px_rgba(0,0,0,0.85)] sm:text-3xl">
-              {roomState.currentPrompt.text}
+              {room.currentPrompt.text}
             </h2>
-            {roomState.currentPrompt.hint && (
-              <p className="mt-2 font-mono text-xs text-[#7eaac2]">
-                {roomState.currentPrompt.hint}
-              </p>
+            {room.currentPrompt.hint && (
+              <p className="mt-2 font-mono text-xs text-[#7eaac2]">{room.currentPrompt.hint}</p>
             )}
 
             {/* Answer Input OR Locked-In Waiting Box */}
@@ -1065,9 +1490,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 )}
                 <div className="mt-3 flex items-center justify-center gap-2 font-mono text-xs text-[#8ab4cb]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#43e8ff]" />
-                  <span>
-                    Waiting for {opponent?.name ?? 'opponent'} to lock in...
-                  </span>
+                  <span>Waiting for {opponent?.name ?? 'opponent'} to lock in...</span>
                 </div>
               </motion.div>
             ) : (
@@ -1137,9 +1560,9 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         )}
 
         {/* 5. SIDE-BY-SIDE ROUND REVEAL */}
-        {roomState && roomState.phase === 'ROUND_REVEAL' && roomState.lastRound && (
+        {room && room.phase === 'ROUND_REVEAL' && room.lastRound && (
           <motion.section
-            key={`versus-reveal-${roomState.lastRound.roundNumber}`}
+            key={`versus-reveal-${room.lastRound.roundNumber}`}
             initial={{ opacity: 0, scale: 0.97 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, y: -16 }}
@@ -1148,28 +1571,28 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
           >
             {/* Round Verdict Banner */}
             <div className="mb-2 font-mono text-[10px] tracking-[0.22em] text-[#8ab4cb] uppercase">
-              {roomState.lastRound.prompt.text}
+              {room.lastRound.prompt.text}
             </div>
 
             <h2
               className="font-pixel text-xl tracking-[0.22em] uppercase sm:text-3xl"
               style={{
                 color:
-                  roomState.lastRound.winnerSocketId === mySocketId
+                  room.lastRound.winnerUid === user?.uid
                     ? '#34d399'
-                    : roomState.lastRound.winnerSocketId === 'tie'
+                    : room.lastRound.winnerUid === 'tie'
                       ? '#facc15'
                       : '#ff4f7b',
               }}
             >
-              {roomState.lastRound.winnerSocketId === mySocketId
+              {room.lastRound.winnerUid === user?.uid
                 ? 'YOU TOOK THE ROUND!'
-                : roomState.lastRound.winnerSocketId === 'tie'
+                : room.lastRound.winnerUid === 'tie'
                   ? 'DEAD HEAT TIE!'
                   : `${opponent?.name ?? 'OPPONENT'} TOOK THE ROUND!`}
             </h2>
 
-            {roomState.lastRound.sameAnswerClash && (
+            {room.lastRound.sameAnswerClash && (
               <div className="mt-2 inline-flex items-center gap-1.5 border border-[#facc15] bg-[#2a2107]/90 px-3 py-1 font-pixel text-[10px] tracking-[0.18em] text-[#fde047] uppercase">
                 <Zap className="h-3.5 w-3.5" />
                 <span>SAME ANSWER CLASH!</span>
@@ -1179,17 +1602,16 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
             {/* Side-by-Side Comparison Cards */}
             <div className="mt-5 grid w-full grid-cols-1 gap-4 sm:grid-cols-2">
               {[me, opponent].map((player, idx) => {
-                if (!player) return null;
-                const res = roomState.lastRound!.results[player.socketId];
+                if (!player || !room.lastRound) return null;
+                const res = getRoundResultForUid(room.lastRound, player.uid);
                 if (!res) return null;
                 const isMe = idx === 0;
-                const isWinner = roomState.lastRound!.winnerSocketId === player.socketId;
-                const tierColor =
-                  res.tier === 'missed' ? '#5b7694' : TIERS[res.tier].color;
+                const isWinner = room.lastRound.winnerUid === player.uid;
+                const tierColor = res.tier === 'missed' ? '#5b7694' : TIERS[res.tier].color;
 
                 return (
                   <div
-                    key={player.socketId}
+                    key={player.uid}
                     className={`flex flex-col items-center border-2 bg-[#061524]/92 p-5 backdrop-blur-xs ${
                       isWinner
                         ? 'border-[#34d399] shadow-[0_0_24px_rgba(52,211,153,0.22)]'
@@ -1202,9 +1624,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                       <span className={isMe ? 'text-[#43e8ff]' : 'text-[#ff7b9c]'}>
                         {player.name} {isMe ? '(YOU)' : ''}
                       </span>
-                      {isWinner && (
-                        <span className="font-bold text-[#34d399]">+ROUND WIN</span>
-                      )}
+                      {isWinner && <span className="font-bold text-[#34d399]">+ROUND WIN</span>}
                     </div>
 
                     <div className="my-3 flex h-14 items-center justify-center">
@@ -1248,8 +1668,8 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
             {/* Subtle Common vs Deep Gem */}
             <div className="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-1 font-mono text-[10px] text-[#5c849e]">
-              <span>common: {roomState.lastRound.prompt.samplePlankton}</span>
-              <span>deep gem: {roomState.lastRound.prompt.sampleKrillion}</span>
+              <span>common: {room.lastRound.prompt.samplePlankton}</span>
+              <span>deep gem: {room.lastRound.prompt.sampleKrillion}</span>
             </div>
 
             {/* Bottom Floating Ready / Next Bar */}
@@ -1262,11 +1682,8 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               >
                 <span>
                   {me?.readyForNext
-                    ? `READY (${
-                        roomState.players.filter((p) => p.readyForNext).length
-                      }/${roomState.players.length})`
-                    : roomState.totalRounds > 0 &&
-                        roomState.roundNumber >= roomState.totalRounds
+                    ? `READY (${(room.hostReady ? 1 : 0) + (room.guestReady ? 1 : 0)}/2)`
+                    : room.totalRounds > 0 && room.roundNumber >= room.totalRounds
                       ? 'VIEW FINAL SCORE ▼'
                       : 'NEXT ROUND ▼'}
                 </span>
@@ -1277,10 +1694,10 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 )}
               </button>
 
-              {roomState.totalRounds === 0 && roomState.history.length >= 1 && (
+              {room.totalRounds === 0 && room.roundNumber >= 1 && (
                 <button
                   type="button"
-                  onClick={() => socketRef.current?.emit('versus:end_endless')}
+                  onClick={handleEndEndless}
                   className="inline-flex items-center gap-1.5 border border-[#ff4f7b] bg-[#180a16]/95 px-4 py-3.5 font-pixel text-[10px] tracking-widest whitespace-nowrap text-[#ff9bb4] uppercase transition hover:bg-[#ff4f7b] hover:text-white"
                 >
                   <Flag className="h-3.5 w-3.5" />
@@ -1292,7 +1709,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
         )}
 
         {/* 6. MATCH OVER DEBRIEF */}
-        {roomState && roomState.phase === 'MATCH_OVER' && (
+        {room && room.phase === 'MATCH_OVER' && (
           <motion.section
             key="versus-gameover"
             initial={{ opacity: 0, y: 14 }}
@@ -1304,32 +1721,32 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               {/* Match Result Banner */}
               <div className="text-center">
                 <div className="font-mono text-[10px] tracking-[0.26em] text-[#7ea7bf] uppercase">
-                  1v1 DUEL COMPLETE · {roomState.history.length}{' '}
-                  {roomState.history.length === 1 ? 'ROUND' : 'ROUNDS'}
+                  1v1 DUEL COMPLETE · {displayHistory.length}{' '}
+                  {displayHistory.length === 1 ? 'ROUND' : 'ROUNDS'}
                 </div>
                 <h2
                   className="mt-2 font-pixel text-3xl tracking-[0.24em] uppercase sm:text-4xl"
                   style={{
                     color:
-                      roomState.winnerSocketId === mySocketId
+                      room.winnerUid === user?.uid
                         ? '#34d399'
-                        : roomState.winnerSocketId === 'tie'
+                        : room.winnerUid === 'tie'
                           ? '#facc15'
                           : '#ff4f7b',
                     textShadow:
-                      roomState.winnerSocketId === mySocketId
+                      room.winnerUid === user?.uid
                         ? '0 0 22px rgba(52,211,153,0.55)'
                         : '0 0 22px rgba(255,79,123,0.45)',
                   }}
                 >
-                  {roomState.winnerSocketId === mySocketId
+                  {room.winnerUid === user?.uid
                     ? 'VICTORY!'
-                    : roomState.winnerSocketId === 'tie'
+                    : room.winnerUid === 'tie'
                       ? 'DRAW!'
                       : 'DEFEAT'}
                 </h2>
-                {roomState.notice && (
-                  <p className="mt-2 font-mono text-xs text-[#fde047]">{roomState.notice}</p>
+                {room.notice && (
+                  <p className="mt-2 font-mono text-xs text-[#fde047]">{room.notice}</p>
                 )}
               </div>
 
@@ -1338,10 +1755,10 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
                 {[me, opponent].map((p, idx) => {
                   if (!p) return null;
                   const isMe = idx === 0;
-                  const isWinner = roomState.winnerSocketId === p.socketId;
+                  const isWinner = room.winnerUid === p.uid;
                   return (
                     <div
-                      key={p.socketId}
+                      key={p.uid}
                       className={`flex items-center justify-between border-2 p-4 ${
                         isWinner
                           ? 'border-[#34d399] bg-[#072622]'
@@ -1376,11 +1793,11 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
               </div>
 
               {/* Round-by-Round Breakdown */}
-              {roomState.history.length > 0 && (
+              {displayHistory.length > 0 && (
                 <div className="mt-5 max-h-60 space-y-2 overflow-y-auto pr-1">
-                  {roomState.history.map((rec) => {
-                    const myR = me ? rec.results[me.socketId] : undefined;
-                    const opR = opponent ? rec.results[opponent.socketId] : undefined;
+                  {displayHistory.map((rec) => {
+                    const myR = me ? getRoundResultForUid(rec, me.uid) : null;
+                    const opR = opponent ? getRoundResultForUid(rec, opponent.uid) : null;
                     return (
                       <div
                         key={rec.roundNumber}
@@ -1432,29 +1849,12 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
               {/* Action Buttons */}
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-                {!roomState.opponentLeft && roomState.players.length >= 2 && (
-                  <button
-                    type="button"
-                    onClick={() => socketRef.current?.emit('versus:rematch')}
-                    className="cyan-box inline-flex items-center gap-2 px-6 py-3 font-pixel text-xs tracking-[0.18em] text-white uppercase transition"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5 text-[#43e8ff]" />
-                    <span>
-                      {me?.wantsRematch
-                        ? `REMATCH VOTED (${
-                            roomState.players.filter((p) => p.wantsRematch).length
-                          }/2)`
-                        : 'REMATCH ▼'}
-                    </span>
-                  </button>
-                )}
-
                 <button
                   type="button"
                   onClick={handleLeaveRoomToLobby}
-                  className="border border-[#43e8ff]/60 bg-[#082036] px-5 py-3 font-pixel text-xs tracking-[0.16em] text-[#9be8ff] uppercase transition hover:border-[#43e8ff] hover:text-white"
+                  className="cyan-box px-6 py-3 font-pixel text-xs tracking-[0.18em] text-white uppercase transition"
                 >
-                  NEW DUEL
+                  NEW 1v1 DUEL ▼
                 </button>
 
                 <button
@@ -1472,3 +1872,9 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     </div>
   );
 };
+
+export const VersusArena: React.FC<VersusArenaProps> = (props) => (
+  <VersusErrorBoundary onExit={props.onExit}>
+    <VersusArenaInner {...props} />
+  </VersusErrorBoundary>
+);
