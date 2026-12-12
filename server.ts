@@ -1891,6 +1891,43 @@ async function startServer() {
       }
     });
 
+    socket.on('versus:skip', () => {
+      const code = socketToRoom.get(socket.id);
+      if (!code) return;
+      const room = versusRooms.get(code);
+      if (!room || room.phase !== 'PLAYING' || !room.currentPrompt) return;
+
+      const player = room.players.get(socket.id);
+      if (!player || player.lockedIn || room.submittingSockets.has(socket.id)) return;
+
+      const entry: VersusRoundPlayerResult = {
+        socketId: player.socketId,
+        name: player.name,
+        answer: '',
+        canonicalName: 'Skipped',
+        tier: 'missed',
+        points: 0,
+        meters: 0,
+        estimatedPercent: '0%',
+        reason: 'Skipped this prompt.',
+      };
+
+      room.pendingSubmissions.set(player.socketId, entry);
+      player.lockedIn = true;
+
+      socket.emit('versus:locked', {
+        answer: '',
+        canonicalName: 'Skipped',
+      });
+
+      const allLocked = Array.from(room.players.values()).every((p) => p.lockedIn);
+      if (allLocked) {
+        resolveCurrentRound(room);
+      } else {
+        broadcastRoomState(room);
+      }
+    });
+
     socket.on('versus:next_ready', () => {
       const code = socketToRoom.get(socket.id);
       if (!code) return;

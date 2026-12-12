@@ -7,6 +7,7 @@ import {
   Menu,
   Settings,
   Shirt,
+  SkipForward,
   Sparkles,
   Swords,
   Volume2,
@@ -420,6 +421,11 @@ export default function App() {
     setTimeLeft(PROMPT_TIMER_SECONDS);
     setScreen('PLAYING');
   }, [activePack, ensureEndlessPromptAhead, promptIndex, prompts]);
+
+  const handleSkipPrompt = useCallback(() => {
+    if (screen !== 'PLAYING' || submitting) return;
+    handleDescendNext();
+  }, [handleDescendNext, screen, submitting]);
 
   const commitRoundOutcome = useCallback(
     (outcome: RoundOutcome) => {
@@ -1070,6 +1076,18 @@ export default function App() {
                       : 'rarer valid answers sink deeper · wrong guesses bounce back'}
                   </p>
                 )}
+
+                <div className="mt-4 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handleSkipPrompt}
+                    disabled={submitting}
+                    className="inline-flex items-center gap-1.5 border border-[#244e6e] bg-[#061524]/80 px-3.5 py-1.5 font-mono text-[10px] tracking-[0.2em] text-[#8bb7cf] uppercase backdrop-blur-xs transition hover:border-[#43e8ff] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                    <span>SKIP PROMPT</span>
+                  </button>
+                </div>
               </form>
             </motion.section>
           )}
