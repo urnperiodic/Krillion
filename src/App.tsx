@@ -506,26 +506,41 @@ export default function App() {
     setSubmitting(true);
     setRejectMsg(null);
 
+    const requestBody = JSON.stringify({
+      promptId: currentPrompt.id,
+      promptText: currentPrompt.text,
+      promptHint: currentPrompt.hint,
+      samplePlankton: currentPrompt.samplePlankton,
+      sampleKrillion: currentPrompt.sampleKrillion,
+      answer: trimmed,
+    });
+
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 20000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 22000);
 
     try {
-      const res = await fetch('/api/judge', {
+      let res = await fetch('/api/judge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         signal: controller.signal,
-        body: JSON.stringify({
-          promptId: currentPrompt.id,
-          promptText: currentPrompt.text,
-          promptHint: currentPrompt.hint,
-          samplePlankton: currentPrompt.samplePlankton,
-          sampleKrillion: currentPrompt.sampleKrillion,
-          answer: trimmed,
-        }),
+        body: requestBody,
       });
 
+      // Automatically retry once on transient cold-start 502/503 responses
+      if ((res.status === 502 || res.status === 503) && !controller.signal.aborted) {
+        await new Promise((r) => window.setTimeout(r, 600));
+        res = await fetch('/api/judge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          signal: controller.signal,
+          body: requestBody,
+        });
+      }
+
       if (!res.ok) {
-        let errText = 'Judge connection hiccup — try submitting again.';
+        let errText = `Judge connection hiccup (HTTP ${res.status}) — try submitting again.`;
         try {
           const errData = (await res.json()) as { error?: string };
           if (errData.error) errText = errData.error;

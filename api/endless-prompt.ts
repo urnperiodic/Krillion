@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
-import { getRandomFallbackPrompt } from '../src/data/prompts';
+import { getRandomFallbackPrompt } from '../src/data/prompts.ts';
 
 const PRIMARY_RACE_MODELS = [
   'gemini-3.5-flash-lite',

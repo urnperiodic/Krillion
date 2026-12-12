@@ -139,9 +139,11 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
 
   // Connect Socket.IO when entering 1v1 Arena
   useEffect(() => {
+    let connectFailures = 0;
     const socket = io({
       path: '/socket.io',
       transports: ['polling', 'websocket'],
+      withCredentials: true,
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 800,
@@ -150,6 +152,7 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
     socketRef.current = socket;
 
     socket.on('connect', () => {
+      connectFailures = 0;
       setIsConnected(true);
       setMySocketId(socket.id ?? null);
       setErrorMsg(null);
@@ -200,8 +203,26 @@ export const VersusArena: React.FC<VersusArenaProps> = ({
       setIsConnected(false);
     });
 
-    socket.on('connect_error', () => {
+    socket.on('connect_error', async (err) => {
+      connectFailures += 1;
       setIsConnected(false);
+      console.warn('[Krillion 1v1] Socket connect_error:', err?.message ?? err);
+      if (connectFailures >= 3) {
+        try {
+          const probe = await fetch('/socket.io/?EIO=4&transport=polling', {
+            credentials: 'same-origin',
+          });
+          const ct = probe.headers.get('content-type') ?? '';
+          if (ct.includes('text/html') || probe.status === 404) {
+            setErrorMsg(
+              '1v1 Live Duels require the persistent Node Socket.IO server (serverless static hosts like Vercel only support Solo Endless Dive).'
+            );
+            return;
+          }
+        } catch {
+          // ignore probe network error
+        }
+      }
       setErrorMsg('Reconnecting to the 1v1 duel server...');
     });
 

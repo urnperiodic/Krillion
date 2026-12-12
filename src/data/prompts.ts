@@ -1,7 +1,7 @@
-import type { CuratedPrompt, ThemePackId } from '../types/game';
-import { getDailyDiveNumber } from './ocean';
-import { EXTRA_PROMPTS } from './extraPrompts';
-import { EXPANDED_PROMPTS } from './expandedPrompts';
+import type { CuratedPrompt, ThemePackId } from '../types/game.ts';
+import { getDailyDiveNumber } from './ocean.ts';
+import { EXTRA_PROMPTS } from './extraPrompts.ts';
+import { EXPANDED_PROMPTS } from './expandedPrompts.ts';
 
 const BASE_PROMPTS: CuratedPrompt[] = [
   // ==================== SCIENCE & TECH ====================

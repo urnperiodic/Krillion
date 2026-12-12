@@ -4,7 +4,6 @@ import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import { findPromptById, getRandomFallbackPrompt } from './src/data/prompts.ts';
@@ -831,6 +830,7 @@ Keep "reason" crisp, witty, specific to the answer, and under 16 words.`;
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
   app.post('/api/judge', async (req, res) => {
@@ -977,6 +977,7 @@ async function startServer() {
     pingInterval: 15_000,
     cors: {
       origin: true,
+      credentials: true,
       methods: ['GET', 'POST'],
     },
   });
@@ -1996,6 +1997,7 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2009,7 +2011,7 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Krillion server + Socket.IO listening on http://0.0.0.0:${PORT}`);
   });

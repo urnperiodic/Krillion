@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
-import { findPromptById } from '../src/data/prompts';
+import { findPromptById } from '../src/data/prompts.ts';
 
 type RarityTierId =
   | 'plankton'
