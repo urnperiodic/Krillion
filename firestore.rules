@@ -8,11 +8,7 @@ service cloud.firestore {
 
     // ==================== GLOBAL HARDENED PRIMITIVES ====================
     function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() >= 1;
     }
 
     function incoming() {
@@ -302,20 +298,20 @@ service cloud.firestore {
     // ==================== COLLECTION: versusRooms ====================
     match /versusRooms/{roomCode} {
       // Single-doc get: participants always allowed; any verified diver may look up an open LOBBY by exact room code (or check non-existence)
-      allow get: if isVerified() && isValidRoomCode(roomCode) && (
+      allow get: if isSignedIn() && isValidRoomCode(roomCode) && (
         resource == null ||
         isRoomParticipant(existing()) ||
         (existing().phase == 'LOBBY' && existing().guestUid == '')
       );
 
       // Secure list query: ONLY open public Quick Match lobbies (private room-code rooms are never listable)
-      allow list: if isVerified() &&
+      allow list: if isSignedIn() &&
         resource.data.phase == 'LOBBY' &&
         resource.data.isPublicQueue == true &&
         resource.data.guestUid == '';
 
       // Create: verified host initializes a clean LOBBY room with strict server timestamps
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidRoomCode(roomCode) &&
         isValidRoom(incoming(), roomCode) &&
         incoming().hostUid == request.auth.uid &&
@@ -340,7 +336,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       // Update: validation blueprint FIRST, terminal state lock, then explicit action-based updates
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidRoomCode(roomCode) &&
         isValidRoom(incoming(), roomCode) &&
         existing().phase != 'MATCH_OVER' &&
@@ -367,7 +363,7 @@ service cloud.firestore {
         );
 
       // Delete: host may clean up their own empty LOBBY room
-      allow delete: if isVerified() &&
+      allow delete: if isSignedIn() &&
         isValidRoomCode(roomCode) &&
         existing().hostUid == request.auth.uid &&
         existing().phase == 'LOBBY' &&
@@ -375,16 +371,16 @@ service cloud.firestore {
 
       // ==================== SUBCOLLECTION: rounds (Master Gate) ====================
       match /rounds/{roundId} {
-        allow get: if isVerified() &&
+        allow get: if isSignedIn() &&
           isValidRoomCode(roomCode) &&
           isValidId(roundId) &&
           isRoomParticipant(get(/databases/$(database)/documents/versusRooms/$(roomCode)).data);
 
-        allow list: if isVerified() &&
+        allow list: if isSignedIn() &&
           isValidRoomCode(roomCode) &&
           isRoomParticipant(get(/databases/$(database)/documents/versusRooms/$(roomCode)).data);
 
-        allow create: if isVerified() &&
+        allow create: if isSignedIn() &&
           isValidRoomCode(roomCode) &&
           isValidId(roundId) &&
           isValidRound(incoming(), roomCode) &&

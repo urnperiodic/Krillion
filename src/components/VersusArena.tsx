@@ -1,6 +1,6 @@
 import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, signInAnonymously, signInWithPopup, type User } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -12,7 +12,6 @@ import {
   Loader2,
   Lock,
   LogIn,
-  LogOut,
   Radio,
   SkipForward,
   Sparkles,
@@ -191,6 +190,7 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
   const lastPhaseKeyRef = useRef<string>('');
   const lastTickSecRef = useRef<number>(99);
   const autoJoinedInitialRef = useRef<boolean>(false);
+  const anonAttemptedRef = useRef<boolean>(false);
 
   // Guard refs so Host orchestration transitions fire AT MOST ONCE per state
   const quickMatchLaunchedRef = useRef<string>('');
@@ -199,24 +199,51 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
 
   const cleanDisplayName = sanitizeDiverName(playerName);
 
-  // 1. Auth readiness gate
+  // 1. Auth readiness gate: automatically sign in anonymously so players jump straight in with zero login screen
   useEffect(() => {
+    let active = true;
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (firebaseUser?.displayName) {
-        setPlayerName((prev) => {
-          try {
-            const saved = window.localStorage.getItem(VERSUS_NAME_KEY);
-            if (saved && saved.trim().length > 0) return prev;
-          } catch {
-            // ignore
-          }
-          return loadSavedName(firebaseUser.displayName);
+      if (!active) return;
+      if (firebaseUser) {
+        setUser(firebaseUser);
+        setAuthReady(true);
+        setErrorMsg(null);
+        if (firebaseUser.displayName) {
+          setPlayerName((prev) => {
+            try {
+              const saved = window.localStorage.getItem(VERSUS_NAME_KEY);
+              if (saved && saved.trim().length > 0) return prev;
+            } catch {
+              // ignore
+            }
+            return loadSavedName(firebaseUser.displayName);
+          });
+        }
+        return;
+      }
+
+      if (!anonAttemptedRef.current) {
+        anonAttemptedRef.current = true;
+        void signInAnonymously(auth).catch((err) => {
+          if (!active) return;
+          console.error('[Krillion 1v1] Anonymous sign-in error:', err);
+          const code = (err as { code?: string })?.code ?? '';
+          setErrorMsg(
+            code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation'
+              ? 'Anonymous sign-in is still syncing in Firebase — click Retry or continue with Google.'
+              : 'Could not connect guest session right now — click Retry to reconnect.'
+          );
+          setAuthReady(true);
         });
+      } else {
+        setUser(null);
+        setAuthReady(true);
       }
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   // Persist display name
@@ -517,7 +544,25 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [room?.phase, me?.readyForNext, handleReadyNext]);
 
-  // Auth handlers
+  // Auth retry / fallback handlers (only shown if automatic guest session fails)
+  const handleRetryGuestSession = async () => {
+    setSigningIn(true);
+    setErrorMsg(null);
+    try {
+      await signInAnonymously(auth);
+      soundEngine.playDiveStart();
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      setErrorMsg(
+        code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation'
+          ? 'Anonymous sign-in is not active on this Firebase project yet — double-check it is enabled and saved in Firebase Console, or use Google below.'
+          : 'Still having trouble starting a guest session. Try again or use Google below.'
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
     setErrorMsg(null);
@@ -527,25 +572,15 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
     } catch (err) {
       const code = (err as { code?: string })?.code ?? '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setErrorMsg('Sign-in popup was closed. Click again when ready to dive!');
+        setErrorMsg('Sign-in popup was closed.');
       } else if (code === 'auth/popup-blocked') {
-        setErrorMsg('Browser blocked the Google sign-in popup — please allow popups for this site.');
+        setErrorMsg('Browser blocked the popup — please allow popups for this site.');
       } else {
         setErrorMsg('Could not sign in with Google right now. Please try again.');
       }
     } finally {
       setSigningIn(false);
     }
-  };
-
-  const handleSignOut = async () => {
-    if (room && user) {
-      await leaveOrForfeitRoom(room, user.uid, cleanDisplayName).catch(() => undefined);
-    }
-    setActiveRoomCode(null);
-    setRoom(null);
-    setRounds([]);
-    await signOut(auth).catch(() => undefined);
   };
 
   // Lobby & Match Action Handlers
@@ -950,42 +985,48 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
                     <PixelBuddySprite id={selectedBuddy} size={40} />
                   </div>
                   <h1 className="mt-4 font-pixel text-xl tracking-[0.18em] text-white uppercase sm:text-2xl">
-                    DIVER SIGN-IN REQUIRED
+                    GUEST SESSION PAUSED
                   </h1>
                   <p className="mx-auto mt-2.5 max-w-md font-mono text-xs leading-relaxed text-[#8bb7cf]">
-                    Sign in with Google to create live 1v1 room codes, share invite links, and
-                    battle challengers in real time from any device.
+                    We tried starting an instant no-login 1v1 session, but Firebase didn&apos;t
+                    connect yet.
                   </p>
-                  {initialRoomCode && (
-                    <div className="mt-3 inline-block border border-[#34d399]/60 bg-[#072622] px-3 py-1.5 font-mono text-[11px] text-[#7df2c4]">
-                      Room invite detected: <strong className="tracking-widest">{parseRoomCodeInput(initialRoomCode)}</strong> — you&apos;ll join automatically after sign-in.
-                    </div>
-                  )}
                   {errorMsg && (
                     <div className="mt-4 border border-[#ff4f7b] bg-[#2a0c1a]/90 px-3.5 py-2 font-mono text-xs text-[#ff9bb4]">
                       {errorMsg}
                     </div>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    disabled={signingIn}
-                    className="cyan-box mt-6 inline-flex w-full items-center justify-center gap-3 px-6 py-4 font-pixel text-xs tracking-[0.2em] text-white uppercase transition disabled:opacity-50"
-                  >
-                    {signingIn ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
-                    ) : (
-                      <LogIn className="h-4 w-4 text-[#43e8ff]" />
-                    )}
-                    <span>{signingIn ? 'SIGNING IN...' : 'SIGN IN WITH GOOGLE ▼'}</span>
-                  </button>
+                  <div className="mt-6 flex flex-col gap-3">
+                    <button
+                      type="button"
+                      onClick={handleRetryGuestSession}
+                      disabled={signingIn}
+                      className="cyan-box inline-flex w-full items-center justify-center gap-3 px-6 py-3.5 font-pixel text-xs tracking-[0.2em] text-white uppercase transition disabled:opacity-50"
+                    >
+                      {signingIn ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-[#43e8ff]" />
+                      ) : (
+                        <Zap className="h-4 w-4 text-[#43e8ff]" />
+                      )}
+                      <span>{signingIn ? 'CONNECTING...' : 'RETRY INSTANT GUEST DIVE ▼'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      disabled={signingIn}
+                      className="inline-flex w-full items-center justify-center gap-2 border border-[#2a4f6b] bg-[#04101d] px-4 py-2.5 font-mono text-[11px] tracking-wider text-[#8bb7cf] uppercase transition hover:border-[#43e8ff] hover:text-white disabled:opacity-50"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>Or Sign In With Google</span>
+                    </button>
+                  </div>
                 </>
               )}
             </div>
           </motion.section>
         )}
 
-        {/* 1. ENTRY LOBBY (Signed in, not yet in a room) */}
+        {/* 1. ENTRY LOBBY (Ready, not yet in a room) */}
         {authReady && user && !room && (
           <motion.section
             key="versus-entry"
@@ -1006,20 +1047,9 @@ const VersusArenaInner: React.FC<VersusArenaProps> = ({
                 <span>Surface</span>
               </button>
 
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2 font-pixel text-xs tracking-[0.2em] text-[#ff4f7b] uppercase">
-                  <Swords className="h-4 w-4" />
-                  <span>1v1 VERSUS ARENA</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  title="Sign out"
-                  className="inline-flex items-center gap-1.5 border border-[#234561] bg-[#061524]/90 px-2.5 py-1.5 font-mono text-[10px] tracking-wider text-[#7ea7bf] uppercase transition hover:border-[#ff4f7b] hover:text-[#ff9bb4]"
-                >
-                  <LogOut className="h-3 w-3" />
-                  <span>Sign Out</span>
-                </button>
+              <div className="flex items-center gap-2 font-pixel text-xs tracking-[0.2em] text-[#ff4f7b] uppercase">
+                <Swords className="h-4 w-4" />
+                <span>1v1 VERSUS ARENA</span>
               </div>
             </div>
 
